@@ -1,0 +1,1662 @@
+"""``pictograph local ...``: Pictograph local - a deployment or a workflow on this machine, offline (ROADMAP Program
+P). The platform is asked once, for the bundle; every run after it is local::
+
+    pictograph local deployments pull "Swift Falcon"                 # the bundle, kept in ~/.pictograph/local/
+    pictograph local deployments create street-detector             # a model as a deployment
+    pictograph local deployments run "Swift Falcon" --source street.mp4            # the local UI, at the run
+    pictograph local deployments run "Swift Falcon" --source rtsp://cam/live --headless --frames
+    pictograph local deployments update "Swift Falcon" --confidence 0.6 --source camera   # a running run takes it
+    pictograph local deployments logs "Swift Falcon" --live
+    pictograph local deployments bench "Swift Falcon" --source street.mp4
+    pictograph local cameras
+    pictograph local doctor
+
+The structure is the cloud CLI's (``pictograph deployments ...``), noun first; a local deployment or workflow is named
+by its local name. A run's source is ``camera``, ``camera:N``, an ``rtsp://`` URL or a video file. ``--headless`` runs
+with no UI: the engine's lines on stdout - each second's stats, and with ``--frames`` each frame's message - as
+``pictograph deployments stream`` prints. Its saved settings (``update``; the local UI's Configuration) are read by
+the engine as it starts and applied while it runs; a run's own flags win for that run. Every run writes its log under
+``~/.pictograph/local/logs/``; ``logs`` reads it in the cloud log's own record shape.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import shutil
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Annotated, Any, cast
+
+import typer
+from rich.markup import escape
+
+from pictograph.cli import _live_log
+from pictograph.cli._errors import CliError, ExitCode, command_group
+from pictograph.cli._format import console, err_console, print_json, print_json_line, print_table
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from pictograph.client import Client
+    from pictograph.local import Bundle, LocalHome
+    from pictograph.local._service import Services
+    from pictograph.models.local import LocalAccelerator, LocalPrecision
+
+app = command_group(no_args_is_help=True)
+deployments_app = command_group(no_args_is_help=True)
+workflows_app = command_group(no_args_is_help=True)
+app.add_typer(
+    deployments_app,
+    name="deployments",
+    help="Local deployments: create, pull, list, get, update, run, start, stop, logs, bench, delete.",
+)
+app.add_typer(
+    workflows_app,
+    name="workflows",
+    help="Local workflows: pull, list, get, update, run, start, stop, logs, bench, delete.",
+)
+
+SOURCE_HELP = "camera, camera:N, rtsp://... or a video file. Default: the bundle's own."
+ACCELERATOR_HELP = (
+    "apple (Core ML: fp16 on the Neural Engine, fp32 on the GPU) or cuda (TensorRT on an NVIDIA GPU, in Docker). "
+    "Default: this machine's."
+)
+PRECISION_HELP = "fp16 or fp32. Default: the deployment's or the model's."
+JSON_HELP = "Print JSON."
+_ACCELERATORS = ("apple", "cuda")
+_PRECISIONS = ("fp16", "fp32")
+
+
+def _home() -> LocalHome:
+    from pictograph.local import LocalHome
+
+    return LocalHome()
+
+
+def _accelerator(value: str | None) -> LocalAccelerator:
+    """The bundle's accelerator: the one named, else this machine's own (a Mac with Apple silicon: apple; an NVIDIA GPU
+    with Docker: cuda). A machine with neither names the one it pulls for (a bundle carried to another machine)."""
+    if value is None:
+        from pictograph.local._doctor import machine_accelerator
+
+        found = machine_accelerator()
+        if found is not None:
+            return found
+        raise typer.BadParameter(
+            "this machine is neither a Mac with Apple silicon nor an NVIDIA GPU with Docker: name the machine's it is "
+            "pulled for, apple or cuda.",
+            param_hint="--accelerator",
+        )
+    if value not in _ACCELERATORS:
+        raise typer.BadParameter(f"apple or cuda, not {value!r}.", param_hint="--accelerator")
+    return cast("LocalAccelerator", value)
+
+
+def _precision(value: str | None) -> LocalPrecision | None:
+    if value is not None and value not in _PRECISIONS:
+        raise typer.BadParameter(f"fp16 or fp32, not {value!r}.", param_hint="--precision")
+    return cast("LocalPrecision | None", value)
+
+
+def _source_option() -> Any:
+    return typer.Option("--source", "-s", help=SOURCE_HELP)
+
+
+def _camera_format_words(words: str | None) -> str | None:
+    from pictograph.local._engine import camera_format
+
+    if words is None:
+        return None
+    try:
+        return camera_format(words)
+    except ValueError as e:
+        raise typer.BadParameter(str(e), param_hint="--camera-format") from e
+
+
+def _camera_format_option() -> Any:
+    return typer.Option(
+        "--camera-format",
+        help="A camera source's format: WIDTHxHEIGHT@RATE, either part alone. Default: 1280x720@30.",
+        callback=_camera_format_words,
+    )
+
+
+# ------------------------------------------------------------------------------------------------------- pulling
+
+
+def _pull(
+    kind: str,
+    ref: str,
+    *,
+    name: str | None,
+    model: bool,
+    accelerator: str | None,
+    precision: str | None,
+    json_output: bool,
+    api_key: str | None,
+) -> None:
+    from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn
+
+    from pictograph.cli._client import get_client
+    from pictograph.local import pull
+
+    home = _home()
+    # offline, nothing is asked of the platform (and no key is looked for): said before anything else
+    home.require_connected("Pulling")
+    accel, prec = _accelerator(accelerator), _precision(precision)
+    client = get_client(api_key)
+
+    def on_wait(delay: float, waited: float, message: str) -> None:
+        err_console.print(
+            f"[dim]{escape(message or 'Its program is being built.')} Asking again in {delay:.0f} s "
+            f"({waited:.0f} s so far).[/dim]",
+            soft_wrap=True,
+        )
+
+    with Progress(
+        TextColumn("{task.description}"),
+        BarColumn(),
+        DownloadColumn(),
+        console=err_console,
+        transient=True,
+    ) as bar:
+        tasks: dict[str, Any] = {}
+
+        def progress(what: str, done: int, total: int) -> None:
+            if what not in tasks:
+                tasks[what] = bar.add_task(escape(f"{what}'s program"), total=total or None)
+            bar.update(tasks[what], completed=done, total=total or None)
+
+        bundle = pull(
+            client,
+            home,
+            kind,
+            ref,
+            name=name,
+            model=model,
+            accelerator=accel,
+            precision=prec,
+            on_wait=on_wait,
+            progress=progress,
+        )
+    _prepare(bundle, home)
+    if json_output:
+        print_json(bundle.detail())
+        return
+    models = ", ".join(
+        " ".join(
+            str(x) for x in (m.get("name"), f"v{m['version']}" if m.get("version") else None) if x
+        )
+        for m in bundle.model_summaries()
+    )
+    console.print(
+        f"Pulled {escape(bundle.name)} ({escape(models or 'no models')}; {escape(bundle.precision or '-')} on "
+        f"{escape(bundle.accelerator)}) into {escape(str(bundle.dir))}.",
+        soft_wrap=True,
+        highlight=False,
+    )
+    console.print(
+        f"Run it: pictograph local {kind}s run {escape(_quoted(bundle.name))} --source FILE",
+        highlight=False,
+    )
+
+
+def _prepare(bundle: Bundle, home: LocalHome) -> None:
+    """Its programs made ready where they are kept, as it is pulled (``pictograph.local._prepare``), said on stderr: a
+    failure is said and keeps the bundle (its first run prepares it, and says the same)."""
+    from pictograph.local._prepare import prepare_bundle
+
+    result = prepare_bundle(
+        bundle,
+        offline=home.offline,
+        on_start=lambda doing: err_console.print(f"[dim]{doing}[/dim]", soft_wrap=True),
+    )
+    for proof in result.proofs:
+        _say_proof(proof)
+    if result.state == "ready":
+        err_console.print(
+            f"Ready: its first run starts at once (prepared in {(result.ms or 0) / 1000:.1f} s).",
+            soft_wrap=True,
+            highlight=False,
+        )
+    elif result.state == "timeout":
+        err_console.print(
+            "[yellow]Preparing it took over an hour[/yellow]: its first run finishes it."
+        )
+    elif result.state == "failed":
+        err_console.print(
+            f"[yellow]It could not be prepared here[/yellow]: {escape(result.error or 'no word')}. "
+            "Its first run tries again.",
+            soft_wrap=True,
+        )
+
+
+def _client_factory(api_key: str | None) -> Callable[[], Client]:
+    """The platform's client, made when a connected page first asks for it - never at the hub's start, so an offline
+    machine with no key opens its UI as well as any."""
+
+    def make() -> Client:
+        from pictograph.cli._client import get_client
+
+        return get_client(api_key)
+
+    return make
+
+
+def _quoted(name: str) -> str:
+    return f'"{name}"' if any(c.isspace() for c in name) else name
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+@deployments_app.command(
+    "create",
+    help="A model as a local deployment, at its effective version (a deployment's): its bundle from the platform (its "
+    "Core ML program, built the first time: a minute or two), kept in ~/.pictograph/local/deployments/.",
+)
+def create_deployment(
+    model: Annotated[
+        str,
+        typer.Argument(help="The model, by name (as `pictograph deployments create` takes it)."),
+    ],
+    name: Annotated[
+        str | None,
+        typer.Option(
+            "--name", help="Its name, as a deployment's create names one. Default: the model's."
+        ),
+    ] = None,
+    precision: Annotated[str | None, typer.Option("--precision", help=PRECISION_HELP)] = None,
+    accelerator: Annotated[str | None, typer.Option("--accelerator", help=ACCELERATOR_HELP)] = None,
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+    api_key: Annotated[str | None, typer.Option("--api-key")] = None,
+) -> None:
+    _pull(
+        "deployment",
+        model,
+        name=name,
+        model=True,
+        accelerator=accelerator,
+        precision=precision,
+        json_output=json_output,
+        api_key=api_key,
+    )
+
+
+@deployments_app.command(
+    "pull",
+    help="A deployment of the platform, kept locally: its compiled spec, its model's program, its look. Pulling again "
+    "brings what changed and keeps its settings.",
+)
+def pull_deployment(
+    deployment: Annotated[str, typer.Argument(help="The deployment, by name.")],
+    name: Annotated[
+        str | None, typer.Option("--name", help="Its local name. Default: the deployment's.")
+    ] = None,
+    precision: Annotated[str | None, typer.Option("--precision", help=PRECISION_HELP)] = None,
+    accelerator: Annotated[str | None, typer.Option("--accelerator", help=ACCELERATOR_HELP)] = None,
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+    api_key: Annotated[str | None, typer.Option("--api-key")] = None,
+) -> None:
+    _pull(
+        "deployment",
+        deployment,
+        name=name,
+        model=False,
+        accelerator=accelerator,
+        precision=precision,
+        json_output=json_output,
+        api_key=api_key,
+    )
+
+
+@workflows_app.command(
+    "pull",
+    help="A workflow of the platform, kept locally: its compiled spec, each model's program, its events' names. The "
+    "engine refuses, in its words, what it cannot run yet.",
+)
+def pull_workflow(
+    workflow: Annotated[str, typer.Argument(help="The workflow, by name.")],
+    name: Annotated[
+        str | None, typer.Option("--name", help="Its local name. Default: the workflow's.")
+    ] = None,
+    precision: Annotated[
+        str | None, typer.Option("--precision", help="fp16 or fp32. Default: each model block's.")
+    ] = None,
+    accelerator: Annotated[str | None, typer.Option("--accelerator", help=ACCELERATOR_HELP)] = None,
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+    api_key: Annotated[str | None, typer.Option("--api-key")] = None,
+) -> None:
+    _pull(
+        "workflow",
+        workflow,
+        name=name,
+        model=False,
+        accelerator=accelerator,
+        precision=precision,
+        json_output=json_output,
+        api_key=api_key,
+    )
+
+
+# ------------------------------------------------------------------------------------------------------- list / get / delete
+
+
+def _list(kind: str, json_output: bool) -> None:
+    home = _home()
+    bundles = home.bundles(kind)
+    services = _services(home)
+    running = {b.name: services.describe(kind, b.name) for b in bundles}
+    if json_output:
+        print_json([{**b.summary(), "service": running[b.name]} for b in bundles])
+        return
+    rows = [
+        {
+            "name": b.name,
+            "service": _service_words(running[b.name]),
+            "models": ", ".join(str(m.get("name")) for m in b.model_summaries()),
+            "precision": b.precision,
+            "accelerator": b.accelerator,
+            "from": " ".join(str(x) for x in (b.source.get("type"), b.source.get("name")) if x)
+            or None,
+            "pulled": (b.pulled_at or "")[:19].replace("T", " ") or None,
+        }
+        for b in bundles
+    ]
+    print_table(rows, title=f"Local {kind}s ({len(rows)})", no_wrap=("name",))
+
+
+def _get(kind: str, name: str) -> None:
+    home = _home()
+    bundle = home.bundle(kind, name)
+    runs = home.runs(kind, bundle.name)
+    print_json(
+        {
+            **bundle.detail(),
+            "dir": str(bundle.dir),
+            "logs": str(home.logs_dir(kind, bundle.name)),
+            "runs": len(runs),
+            "service": _services(home).describe(kind, bundle.name),
+        }
+    )
+
+
+def _delete(kind: str, names: list[str], *, yes: bool, keep_logs: bool) -> None:
+    home = _home()
+    bundles = [
+        home.bundle(kind, name) for name in names
+    ]  # every name found before anything is deleted
+    what = (
+        "" if keep_logs else " and their runs' logs" if len(bundles) > 1 else " and its runs' logs"
+    )
+    listed = ", ".join(b.name for b in bundles)
+    if not yes and not typer.confirm(
+        f"Delete the local {kind}{'s' if len(bundles) > 1 else ''} {listed}{what}?"
+    ):
+        raise typer.Abort()
+    services = _services(home)
+    for b in bundles:
+        services.uninstall(
+            kind, b.name
+        )  # its service first: an engine never runs a bundle deleted under it
+    deleted = [home.delete(kind, b.name, logs=not keep_logs) for b in bundles]
+    print_json(deleted[0] if len(deleted) == 1 else deleted)
+
+
+@deployments_app.command("list", help="The deployments kept on this machine.")
+def list_deployments(
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    _list("deployment", json_output)
+
+
+@workflows_app.command("list", help="The workflows kept on this machine.")
+def list_workflows(
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    _list("workflow", json_output)
+
+
+@deployments_app.command(
+    "get", help="A local deployment: its models, classes, look, settings and where it is kept."
+)
+def get_deployment(name: Annotated[str, typer.Argument(help="Its local name.")]) -> None:
+    _get("deployment", name)
+
+
+@workflows_app.command(
+    "get", help="A local workflow: its models, classes, look, settings and where it is kept."
+)
+def get_workflow(name: Annotated[str, typer.Argument(help="Its local name.")]) -> None:
+    _get("workflow", name)
+
+
+# ------------------------------------------------------------------------------------------------------- update
+
+#: `--reset`'s words for each saved setting (the file's keys).
+_RESETS = {
+    "confidence": "confidence",
+    "max-rate": "max_rate",
+    "source": "source",
+    "camera-format": "camera_format",
+    "log-budget": "log_budget_bytes",
+}
+_SIZE_UNITS = {
+    "": 1,
+    "b": 1,
+    "kb": 10**3,
+    "mb": 10**6,
+    "gb": 10**9,
+    "tb": 10**12,
+    "kib": 1 << 10,
+    "mib": 1 << 20,
+    "gib": 1 << 30,
+    "tib": 1 << 40,
+}
+
+
+def _size(words: str | None) -> int | None:
+    """``10GB``, ``500MB``, ``1.5GiB`` or a number of bytes, as bytes (KB/MB/GB/TB decimal, KiB/MiB/GiB/TiB binary)."""
+    import re
+
+    if words is None:
+        return None
+    found = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*", words)
+    unit = (found.group(2) if found else "").lower()
+    if not found or unit not in _SIZE_UNITS:
+        raise typer.BadParameter(
+            f"a size, as 10GB, 500MB or 1.5GiB, not {words!r}.", param_hint="--log-budget"
+        )
+    return int(float(found.group(1)) * _SIZE_UNITS[unit])
+
+
+def _bytes_words(n: Any) -> str:
+    if not isinstance(n, int):
+        return "-"
+    for unit, size in (("TB", 10**12), ("GB", 10**9), ("MB", 10**6)):
+        if n >= size:
+            return f"{n / size:.3g} {unit}"
+    return f"{n:,} bytes"
+
+
+def _live_run(home: LocalHome, kind: str, name: str) -> str | None:
+    """The id of the run whose log is being written now (a running engine of the bundle), else None."""
+    return home.live_run(kind, name)
+
+
+def _update(
+    kind: str,
+    name: str,
+    *,
+    confidence: float | None,
+    max_rate: float | None,
+    source: str | None,
+    camera_format: str | None,
+    log_budget: str | None,
+    reset: list[str] | None,
+    json_output: bool,
+) -> None:
+    home = _home()
+    bundle = home.bundle(kind, name)
+    patch: dict[str, Any] = {}
+    for key, value in (
+        ("confidence", confidence),
+        ("max_rate", max_rate),
+        ("source", source),
+        ("camera_format", camera_format),
+        ("log_budget_bytes", _size(log_budget)),
+    ):
+        if value is not None:
+            patch[key] = value
+    for words in reset or []:
+        reset_key = _RESETS.get(words.strip().lower())
+        if reset_key is None:
+            raise typer.BadParameter(
+                f"one of {', '.join(_RESETS)}, not {words!r}.", param_hint="--reset"
+            )
+        if reset_key in patch:
+            raise typer.BadParameter(f"{words} is both set and reset.", param_hint="--reset")
+        patch[reset_key] = None
+    if not patch:
+        raise CliError(
+            "Name what to change: --confidence, --max-rate, --source, --camera-format, --log-budget, or --reset "
+            "a setting back to its default.",
+            exit_code=ExitCode.INVALID,
+            code="nothing_to_update",
+        )
+    saved = bundle.update_settings(patch)
+    live = _live_run(home, kind, bundle.name)
+    if json_output:
+        print_json(
+            {
+                "kind": kind,
+                "name": bundle.name,
+                "settings": saved,
+                "changed": sorted(patch),
+                "applied_to": live,
+            }
+        )
+        return
+    rows = [
+        {
+            "setting": "confidence",
+            "value": "each model's own" if saved.get("confidence") is None else saved["confidence"],
+        },
+        {
+            "setting": "max rate",
+            "value": "the machine's whole rate"
+            if saved.get("max_rate") is None
+            else f"{saved['max_rate']:g} results a second",
+        },
+        {"setting": "source", "value": saved.get("source") or "none (each run names one)"},
+        {
+            "setting": "camera format",
+            "value": saved.get("camera_format") or "the engine's (1280x720@30 on a Mac)",
+        },
+        {"setting": "log budget", "value": _bytes_words(saved.get("log_budget_bytes"))},
+    ]
+    print_table(rows, title=f"{bundle.name}'s settings", no_wrap=("setting",))
+    err_console.print(
+        f"Its running run ({escape(live)}) takes them within a second."
+        if live
+        else "Its next run starts with them.",
+        soft_wrap=True,
+        highlight=False,
+    )
+
+
+_UPDATE_HELP = (
+    "Change its saved settings - what every run of it starts with, and what a running run takes at once (the "
+    "confidence live; a new max rate, source or camera format by starting the run again). The local UI's "
+    "Configuration writes the same settings."
+)
+
+
+def _o(which: str) -> Any:
+    """A fresh option of `update`'s for each command (never one object shared between two)."""
+    if which == "confidence":
+        return typer.Option(
+            "--confidence", min=0.0, max=1.0, help="Every model's confidence (0 to 1)."
+        )
+    if which == "max_rate":
+        return typer.Option("--max-rate", min=0.1, max=10_000.0, help="At most N results a second.")
+    if which == "source":
+        return typer.Option(
+            "--source",
+            "-s",
+            help="What a run opens on: camera, camera:N, rtsp://... or a video file.",
+        )
+    if which == "log_budget":
+        return typer.Option(
+            "--log-budget",
+            help="The most its runs' logs keep, as 10GB or 500MB (the oldest go first).",
+        )
+    if which == "reset":
+        return typer.Option(
+            "--reset",
+            help="Back to its default: confidence, max-rate, source, camera-format or log-budget (repeat it).",
+        )
+    return typer.Option("--json", help=JSON_HELP)
+
+
+@deployments_app.command("update", help=_UPDATE_HELP)
+def update_deployment(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    confidence: Annotated[float | None, _o("confidence")] = None,
+    max_rate: Annotated[float | None, _o("max_rate")] = None,
+    source: Annotated[str | None, _o("source")] = None,
+    camera_format: Annotated[str | None, _camera_format_option()] = None,
+    log_budget: Annotated[str | None, _o("log_budget")] = None,
+    reset: Annotated[list[str] | None, _o("reset")] = None,
+    json_output: Annotated[bool, _o("json")] = False,
+) -> None:
+    _update(
+        "deployment",
+        name,
+        confidence=confidence,
+        max_rate=max_rate,
+        source=source,
+        camera_format=camera_format,
+        log_budget=log_budget,
+        reset=reset,
+        json_output=json_output,
+    )
+
+
+@workflows_app.command("update", help=_UPDATE_HELP)
+def update_workflow(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    confidence: Annotated[float | None, _o("confidence")] = None,
+    max_rate: Annotated[float | None, _o("max_rate")] = None,
+    source: Annotated[str | None, _o("source")] = None,
+    camera_format: Annotated[str | None, _camera_format_option()] = None,
+    log_budget: Annotated[str | None, _o("log_budget")] = None,
+    reset: Annotated[list[str] | None, _o("reset")] = None,
+    json_output: Annotated[bool, _o("json")] = False,
+) -> None:
+    _update(
+        "workflow",
+        name,
+        confidence=confidence,
+        max_rate=max_rate,
+        source=source,
+        camera_format=camera_format,
+        log_budget=log_budget,
+        reset=reset,
+        json_output=json_output,
+    )
+
+
+# ------------------------------------------------------------------------------------------------------- service
+
+
+def _services(home: LocalHome) -> Services:
+    from pictograph.local._service import Services
+
+    return Services(home)
+
+
+def _service_words(found: dict[str, Any] | None) -> str | None:
+    """A service's state in a table's cell: running, restarting, or not loaded (the system no longer has it)."""
+    if found is None:
+        return None
+    return {"running": "running", "restarting": "restarting"}.get(
+        str(found.get("state")), "not loaded"
+    )
+
+
+def _refuse_if_service(home: LocalHome, kind: str, name: str) -> None:
+    """A run refused while the bundle runs as a service: two engines would share its camera and its log."""
+    found = _services(home).describe(kind, name)
+    if found is not None and found.get("state") in ("running", "restarting"):
+        raise CliError(
+            f"{name} runs as a service on this machine: `pictograph local {kind}s stop {_quoted(name)}` ends it.",
+            exit_code=ExitCode.CONFLICT,
+            code="running_as_service",
+        )
+
+
+def _start(
+    kind: str,
+    name: str,
+    *,
+    source: str | None,
+    confidence: float | None,
+    max_rate: float | None,
+    camera_format: str | None,
+    json_output: bool,
+) -> None:
+    from pictograph.local._service import start_service
+
+    home = _home()
+    bundle = home.bundle(kind, name)
+    engine = _check_runs_here(bundle)
+    chosen = cast("str", _run_source(bundle, source, required=True))
+    services = _services(home)
+    err_console.print(f"Starting {escape(bundle.name)} as a service...", soft_wrap=True)
+    got = start_service(
+        home,
+        bundle,
+        engine,
+        source=chosen,
+        confidence=confidence,
+        max_rate=max_rate,
+        camera_format=camera_format,
+        services=services,
+    )
+    linger = services.linger()
+    if json_output:
+        print_json({**got, "linger": linger})
+        return
+    if got["manager"] == "launchd":
+        when = "at each login"
+    elif linger:
+        when = "at boot"
+    else:
+        when = "at your login (at boot once `sudo loginctl enable-linger $USER` is run)"
+    q = _quoted(bundle.name)
+    console.print(
+        f"{escape(bundle.name)} runs as a service (pid {got['pid']}): started now, again {when}, and again "
+        f"whenever it stops. `pictograph local {kind}s logs {escape(q)} --live` follows it; "
+        f"`pictograph local {kind}s stop {escape(q)}` ends it.",
+        soft_wrap=True,
+        highlight=False,
+    )
+
+
+def _stop(kind: str, name: str, *, json_output: bool) -> None:
+    from pictograph.local import check_name
+
+    home = _home()
+    local = check_name(name)  # its service is stopped even when its bundle is gone
+    if not _services(home).uninstall(kind, local):
+        raise CliError(
+            f"{local} does not run as a service on this machine.",
+            exit_code=ExitCode.NOT_FOUND,
+            code="no_service",
+        )
+    if json_output:
+        print_json({"kind": kind, "name": local, "state": "stopped"})
+        return
+    console.print(
+        f"{escape(local)}'s service ended its run and is removed.", soft_wrap=True, highlight=False
+    )
+
+
+_START_HELP = (
+    "Keep it running as a service of this machine: started now, again at each login (macOS) or at boot (Linux), and "
+    "again whenever it stops - no terminal holds it. Its runs log as every run does (`logs`), and `update` reaches it."
+)
+
+
+@deployments_app.command("start", help=_START_HELP)
+def start_deployment(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    source: Annotated[str | None, _source_option()] = None,
+    confidence: Annotated[float | None, _o("confidence")] = None,
+    max_rate: Annotated[float | None, _o("max_rate")] = None,
+    camera_format: Annotated[str | None, _camera_format_option()] = None,
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    _start(
+        "deployment",
+        name,
+        source=source,
+        confidence=confidence,
+        max_rate=max_rate,
+        camera_format=_camera_format_words(camera_format),
+        json_output=json_output,
+    )
+
+
+@workflows_app.command("start", help=_START_HELP)
+def start_workflow(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    source: Annotated[str | None, _source_option()] = None,
+    confidence: Annotated[float | None, _o("confidence")] = None,
+    max_rate: Annotated[float | None, _o("max_rate")] = None,
+    camera_format: Annotated[str | None, _camera_format_option()] = None,
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    _start(
+        "workflow",
+        name,
+        source=source,
+        confidence=confidence,
+        max_rate=max_rate,
+        camera_format=_camera_format_words(camera_format),
+        json_output=json_output,
+    )
+
+
+@deployments_app.command("stop", help="End its service (its run ends cleanly) and remove it.")
+def stop_deployment(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    _stop("deployment", name, json_output=json_output)
+
+
+@workflows_app.command("stop", help="End its service (its run ends cleanly) and remove it.")
+def stop_workflow(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    _stop("workflow", name, json_output=json_output)
+
+
+# ------------------------------------------------------------------------------------------------------- run
+
+
+def _check_runs_here(bundle: Bundle) -> Path:
+    """The engine to run ``bundle`` with; a failure that says why it cannot run on this machine."""
+    from pictograph.local._doctor import cuda_present, machine
+    from pictograph.local._engine import find_docker, find_engine
+
+    if bundle.accelerator == "cuda":
+        if not cuda_present():
+            raise CliError(
+                f"{bundle.name} is a CUDA bundle: it needs an NVIDIA GPU and Docker, and this machine has not both.",
+                exit_code=ExitCode.CONFLICT,
+                code="accelerator_unavailable",
+            )
+        return find_docker()
+    found = machine()
+    if not found["apple_silicon"]:
+        raise CliError(
+            f"{bundle.name} runs on Apple silicon, and this is {found['system']} on {found['arch']}.",
+            exit_code=ExitCode.CONFLICT,
+            code="accelerator_unavailable",
+        )
+    return find_engine()
+
+
+def _run_source(bundle: Bundle, source: str | None, *, required: bool) -> str | None:
+    from pictograph.local import check_source
+
+    chosen = source if source is not None else bundle.settings().get("source")
+    if chosen is None:
+        if required:
+            raise CliError(
+                f"Name what {bundle.name} runs on: --source camera, camera:N, rtsp://... or a video file.",
+                exit_code=ExitCode.INVALID,
+                code="no_source",
+            )
+        return None
+    return check_source(str(chosen))
+
+
+def _say_run(line: dict[str, Any]) -> None:
+    """A run's state, for a person (stderr). The engine's words are text, never markup (a file may be named
+    `clip [1].mp4`; a stray `[/]` would stop the CLI)."""
+    state, run = line.get("state"), escape(str(line.get("run")))
+    if state == "running":
+        err_console.print(
+            f"Running {run} on {escape(str(line.get('source')))}. Ctrl-C ends it.", soft_wrap=True
+        )
+    elif state == "failed":
+        err_console.print(
+            f"[red]Run {run} failed:[/red] {escape(str(line.get('error')))}", soft_wrap=True
+        )
+    elif state == "ended":
+        summary = _dict(line.get("summary"))
+        latency = _dict(summary.get("latency_ms"))
+        p50 = f", p50 {latency['p50']:g} ms" if isinstance(latency.get("p50"), int | float) else ""
+        err_console.print(
+            f"Run {run} ended: {summary.get('frames', 0):,} frames in {float(summary.get('seconds') or 0):.1f} s, "
+            f"{float(summary.get('results_per_second') or 0):.1f} results a second{p50}.",
+            soft_wrap=True,
+        )
+
+
+def _say_proof(line: dict[str, Any]) -> None:
+    """A platform program's proof as the engine opened it, for a person (stderr): proven, inconclusive (it runs), or
+    refused (the engine ends with its words)."""
+    model, words = escape(str(line.get("model") or "A model")), escape(str(line.get("words") or ""))
+    if line.get("passed") is True:
+        err_console.print(f"{model}: proven here ({words}).", soft_wrap=True, highlight=False)
+    elif line.get("kind") == "tensors":
+        err_console.print(
+            f"[yellow]{model}: its proof is inconclusive[/yellow] ({words}); it runs.",
+            soft_wrap=True,
+            highlight=False,
+        )
+    else:
+        err_console.print(
+            f"[red]{model} does not answer here as the trained model does:[/red] {words}",
+            soft_wrap=True,
+            highlight=False,
+        )
+
+
+def _engine_failed(said: list[dict[str, Any]], code: int | None, tail: str) -> CliError:
+    error = next((str(x.get("message")) for x in said if x.get("type") == "error"), None)
+    failed = next(
+        (
+            str(x.get("error"))
+            for x in reversed(said)
+            if x.get("type") == "run" and x.get("state") == "failed"
+        ),
+        None,
+    )
+    message = error or failed or tail.strip().splitlines()[-1:] or [f"exit {code}"]
+    words = message if isinstance(message, str) else message[0]
+    return CliError(
+        f"The engine stopped: {words}",
+        exit_code=ExitCode.INVALID if code == 2 else ExitCode.FAILED,
+        code="engine_failed",
+        details={"exit": code},
+    )
+
+
+def _headless(
+    bundle: Bundle,
+    home: LocalHome,
+    *,
+    source: str,
+    frames: bool,
+    confidence: float | None,
+    max_rate: float | None,
+    seconds: float | None,
+    camera_format: str | None = None,
+) -> None:
+    from pictograph.local._engine import EngineProcess, engine_command, run_args
+
+    engine = _check_runs_here(bundle)
+    logs = home.make(home.logs_dir(bundle.kind, bundle.name))
+    # the run's own flags alone: the engine reads the bundle's saved settings as it starts, and applies their changes
+    # while it runs (a flag wins for this run)
+    args = run_args(
+        bundle.dir,
+        source=source,
+        headless=True,
+        frames=frames,
+        confidence=confidence,
+        max_rate=max_rate,
+        seconds=seconds,
+        log_dir=logs,
+        camera_format=camera_format,
+    )
+    program, words = engine_command(
+        engine,
+        args,
+        accelerator=bundle.accelerator,
+        bundle_dir=bundle.dir,
+        log_dir=logs,
+        source=source,
+        offline=home.offline,
+    )
+    process = EngineProcess(program, words)
+    err_console.print(f"Opening {escape(bundle.name)}...", soft_wrap=True)
+    said: list[dict[str, Any]] = []
+    stopping = False
+    while True:
+        try:
+            for line in process.lines():
+                print_json_line(line)
+                if line.get("type") in ("run", "error"):
+                    said.append(line)
+                if line.get("type") == "run":
+                    _say_run(line)
+                elif line.get("type") == "proof":
+                    _say_proof(line)
+            break
+        except KeyboardInterrupt:
+            if stopping:
+                process.end(grace=1.0)
+                break
+            stopping = True
+            err_console.print("[dim]Ending the run (Ctrl-C again to stop at once)...[/dim]")
+            process.close_stdin()
+    code = process.end(grace=5.0)
+    runs = [x for x in said if x.get("type") == "run" and x.get("state") in ("ended", "failed")]
+    if code not in (0, None) or (runs and all(x.get("state") == "failed" for x in runs)):
+        raise _engine_failed(said, code, process.stderr_tail())
+    if not runs and any(x.get("type") == "error" for x in said):
+        raise _engine_failed(said, code, process.stderr_tail())
+
+
+def _with_ui(
+    bundle: Bundle,
+    home: LocalHome,
+    *,
+    source: str | None,
+    confidence: float | None,
+    max_rate: float | None,
+    seconds: float | None,
+    camera_format: str | None = None,
+    open_browser: bool,
+) -> None:
+    import webbrowser
+
+    from pictograph.local import Hub
+
+    _check_runs_here(bundle)
+    with Hub(home, client=_client_factory(None)) as hub:
+        err_console.print(f"Opening {escape(bundle.name)}...", soft_wrap=True)
+        session = hub.sessions.start(
+            bundle.kind,
+            bundle.name,
+            source=source,
+            confidence=confidence,
+            max_rate=max_rate,
+            seconds=seconds,
+            camera_format=camera_format,
+        )
+        for proof in session.proofs:
+            _say_proof(proof)
+        if session.run is not None:
+            _say_run(session.run)
+        session.subscribe(lambda line: _say_run(line) if line.get("type") == "run" else None)
+        url = hub.page_url(bundle.kind, bundle.name)
+        err_console.print(
+            f"Pictograph local: {url} (Ctrl-C ends it).", soft_wrap=True, highlight=False
+        )
+        if open_browser:
+            with contextlib.suppress(Exception):
+                webbrowser.open(url)
+        interrupted = False
+        try:
+            while session.alive:
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            interrupted = True
+        err_console.print("[dim]Ending...[/dim]")
+        if interrupted:
+            return
+        # the engine ended by itself: a crash, or a run that failed, is the command's failure (a service manager that
+        # starts a failed deployment again reads it from the exit code)
+        session.process.wait_ended(5.0)
+        code = session.process.returncode
+        said = [x for x in (session.run,) if x is not None]
+        if session.error:
+            said.insert(0, {"type": "error", "message": session.error})
+        failed = bool(said) and (
+            said[-1].get("state") == "failed" or said[0].get("type") == "error"
+        )
+        if code not in (0, None) or failed:
+            raise _engine_failed(said, code, session.process.stderr_tail())
+
+
+def _run(
+    kind: str,
+    name: str,
+    *,
+    source: str | None,
+    headless: bool,
+    frames: bool,
+    confidence: float | None,
+    max_rate: float | None,
+    seconds: float | None,
+    camera_format: str | None = None,
+    open_browser: bool,
+) -> None:
+    home = _home()
+    bundle = home.bundle(kind, name)
+    _refuse_if_service(home, kind, bundle.name)
+    if frames and not headless:
+        raise typer.BadParameter(
+            "--frames prints each frame's message with --headless.", param_hint="--frames"
+        )
+    chosen = _run_source(bundle, source, required=headless)
+    if headless and chosen is not None:
+        _headless(
+            bundle,
+            home,
+            source=chosen,
+            frames=frames,
+            confidence=confidence,
+            max_rate=max_rate,
+            seconds=seconds,
+            camera_format=camera_format,
+        )
+        return
+    _with_ui(
+        bundle,
+        home,
+        source=chosen,
+        confidence=confidence,
+        max_rate=max_rate,
+        seconds=seconds,
+        camera_format=camera_format,
+        open_browser=open_browser,
+    )
+
+
+_RUN_HELP = (
+    "Run it here, offline: the local UI opens at its run (Ctrl-C ends it), or --headless prints the engine's lines - "
+    "each second's stats, with --frames each frame's message - as JSON."
+)
+
+
+@deployments_app.command("run", help=_RUN_HELP)
+def run_deployment(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    source: Annotated[str | None, _source_option()] = None,
+    headless: Annotated[
+        bool, typer.Option("--headless", help="No UI: the engine's lines on stdout.")
+    ] = False,
+    frames: Annotated[
+        bool, typer.Option("--frames", help="With --headless: each frame's message.")
+    ] = False,
+    confidence: Annotated[
+        float | None,
+        typer.Option(
+            "--confidence", min=0.0, max=1.0, help="Every model's confidence. Default: its own."
+        ),
+    ] = None,
+    max_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--max-rate",
+            min=0.1,
+            help="At most N results a second. Default: the machine's whole rate.",
+        ),
+    ] = None,
+    seconds: Annotated[
+        float | None, typer.Option("--seconds", min=0.1, help="End after N seconds.")
+    ] = None,
+    camera_format: Annotated[str | None, _camera_format_option()] = None,
+    no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser.")] = False,
+) -> None:
+    _run(
+        "deployment",
+        name,
+        source=source,
+        headless=headless,
+        frames=frames,
+        confidence=confidence,
+        max_rate=max_rate,
+        seconds=seconds,
+        camera_format=camera_format,
+        open_browser=not no_open,
+    )
+
+
+@workflows_app.command(
+    "run", help=_RUN_HELP + " The engine refuses, in its words, what it cannot run yet."
+)
+def run_workflow(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    source: Annotated[str | None, _source_option()] = None,
+    headless: Annotated[
+        bool, typer.Option("--headless", help="No UI: the engine's lines on stdout.")
+    ] = False,
+    frames: Annotated[
+        bool, typer.Option("--frames", help="With --headless: each frame's message.")
+    ] = False,
+    confidence: Annotated[
+        float | None,
+        typer.Option(
+            "--confidence", min=0.0, max=1.0, help="Every model's confidence. Default: its own."
+        ),
+    ] = None,
+    max_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--max-rate",
+            min=0.1,
+            help="At most N results a second. Default: the machine's whole rate.",
+        ),
+    ] = None,
+    seconds: Annotated[
+        float | None, typer.Option("--seconds", min=0.1, help="End after N seconds.")
+    ] = None,
+    camera_format: Annotated[str | None, _camera_format_option()] = None,
+    no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser.")] = False,
+) -> None:
+    _run(
+        "workflow",
+        name,
+        source=source,
+        headless=headless,
+        frames=frames,
+        confidence=confidence,
+        max_rate=max_rate,
+        seconds=seconds,
+        camera_format=camera_format,
+        open_browser=not no_open,
+    )
+
+
+# ------------------------------------------------------------------------------------------------------- logs
+
+
+def _logs(
+    kind: str,
+    name: str,
+    *,
+    run: str | None,
+    live: bool,
+    kinds: list[str] | None,
+    classes: list[str] | None,
+    min_confidence: float | None,
+    every: int | None,
+    since: str | None,
+    until: str | None,
+    limit: int | None,
+    json_output: bool,
+) -> None:
+    from pictograph.local._records import follow_records, iter_records, query_of
+    from pictograph.local._store import STALE_S, quiet_s
+    from pictograph.models.live_log import LogRecord
+
+    home = _home()
+    bundle = home.bundle(kind, name)
+    if live and run is None:
+        # a run that never ended but has written nothing for STALE_S lost its engine (killed outright): never followed
+        running = [f for f in home.runs(kind, bundle.name) if not f.ended and quiet_s(f) < STALE_S]
+        if not running:
+            raise CliError(
+                f"Nothing of {bundle.name} is running: start it with `pictograph local {kind}s run "
+                f"{_quoted(bundle.name)}`.",
+                exit_code=ExitCode.NOT_FOUND,
+                code="nothing_running",
+            )
+        folder = running[0]
+    else:
+        folder = home.run(kind, bundle.name, run)
+    if live and folder.ended and since is None:
+        raise CliError(
+            f"Run {folder.id} has ended: read it without --live.",
+            exit_code=ExitCode.INVALID,
+            code="run_ended",
+        )
+    split = _live_log._list
+    q = query_of(
+        kinds=split(kinds),
+        classes=split(classes),
+        min_confidence=min_confidence,
+        every=every,
+        since=since,
+        until=until,
+        limit=100,
+    )
+    ctx = bundle.context()
+    records = (
+        follow_records(
+            folder,
+            q,
+            ctx,
+            sleep=time.sleep,
+            from_start=since is not None,
+            # its engine gone (killed outright, so no summary ends it): the follower stops
+            stop=lambda: quiet_s(folder) >= STALE_S,
+        )
+        if live
+        else iter_records(folder, q, ctx)
+    )
+    stream = (LogRecord.model_validate(r) for r in records)
+    _live_log.show(
+        stream,
+        title=f"Log of {bundle.name}, run {folder.id}",
+        json_output=json_output,
+        limit=limit,
+        download=None,
+        live=live,
+    )
+
+
+_LOGS_HELP = (
+    "Its runs' log, in the cloud log's record shape (as `pictograph deployments logs` prints it): its newest run "
+    "unless --run names one. --live prints each record as the running run writes it, until it ends or Ctrl-C."
+)
+
+
+def _log_option(which: str) -> Any:
+    """A fresh `logs` option for each command, named as the cloud's `deployments logs` names it."""
+    if which == "run":
+        return typer.Option("--run", help="The run, by its id. Default: the newest.")
+    if which == "live":
+        return typer.Option(
+            "--live",
+            "--follow",
+            "-f",
+            help="A live connection: each record as the running run writes it, until it ends or Ctrl-C (with --since, "
+            "its records from then first). -f and --follow are aliases.",
+        )
+    if which == "kind":
+        return typer.Option(
+            "--kind",
+            help="Only this kind: frame, event, capture, stats or status (repeat it, or comma-separate).",
+        )
+    if which == "class":
+        return typer.Option(
+            "--class",
+            help="Only records with an annotation of this class (repeat it, or comma-separate).",
+        )
+    if which == "min_confidence":
+        return typer.Option("--min-confidence", min=0.0, max=1.0, help=_live_log.CONFIDENCE_HELP)
+    if which == "every":
+        return typer.Option("--every", min=1, help=_live_log.EVERY_HELP)
+    if which == "since":
+        return typer.Option(
+            "--since", help="Where it starts: a duration ago (30s, 10m) or an ISO 8601 time."
+        )
+    if which == "until":
+        return typer.Option("--until", help="Where it ends (the same forms).")
+    if which == "limit":
+        return typer.Option("--limit", "-n", min=0, help=_live_log.LIMIT_HELP)
+    return typer.Option("--json", help=_live_log.JSON_HELP)
+
+
+@deployments_app.command("logs", help=_LOGS_HELP)
+def logs_deployment(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    run: Annotated[str | None, _log_option("run")] = None,
+    live: Annotated[bool, _log_option("live")] = False,
+    kinds: Annotated[list[str] | None, _log_option("kind")] = None,
+    classes: Annotated[list[str] | None, _log_option("class")] = None,
+    min_confidence: Annotated[float | None, _log_option("min_confidence")] = None,
+    every: Annotated[int | None, _log_option("every")] = None,
+    since: Annotated[str | None, _log_option("since")] = None,
+    until: Annotated[str | None, _log_option("until")] = None,
+    limit: Annotated[int | None, _log_option("limit")] = None,
+    json_output: Annotated[bool, _log_option("json")] = False,
+) -> None:
+    _logs(
+        "deployment",
+        name,
+        run=run,
+        live=live,
+        kinds=kinds,
+        classes=classes,
+        min_confidence=min_confidence,
+        every=every,
+        since=since,
+        until=until,
+        limit=limit,
+        json_output=json_output,
+    )
+
+
+@workflows_app.command("logs", help=_LOGS_HELP)
+def logs_workflow(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    run: Annotated[str | None, _log_option("run")] = None,
+    live: Annotated[bool, _log_option("live")] = False,
+    kinds: Annotated[list[str] | None, _log_option("kind")] = None,
+    classes: Annotated[list[str] | None, _log_option("class")] = None,
+    min_confidence: Annotated[float | None, _log_option("min_confidence")] = None,
+    every: Annotated[int | None, _log_option("every")] = None,
+    since: Annotated[str | None, _log_option("since")] = None,
+    until: Annotated[str | None, _log_option("until")] = None,
+    limit: Annotated[int | None, _log_option("limit")] = None,
+    json_output: Annotated[bool, _log_option("json")] = False,
+) -> None:
+    _logs(
+        "workflow",
+        name,
+        run=run,
+        live=live,
+        kinds=kinds,
+        classes=classes,
+        min_confidence=min_confidence,
+        every=every,
+        since=since,
+        until=until,
+        limit=limit,
+        json_output=json_output,
+    )
+
+
+# ------------------------------------------------------------------------------------------------------- ui / bench / doctor
+
+
+@app.command("ui", help="The local UI alone: every local deployment and workflow, until Ctrl-C.")
+def ui(
+    port: Annotated[
+        int | None,
+        typer.Option("--port", min=1, max=65535, help="Its port. Default: 8370, else a free one."),
+    ] = None,
+    no_open: Annotated[bool, typer.Option("--no-open", help="Do not open the browser.")] = False,
+    api_key: Annotated[
+        str | None,
+        typer.Option(
+            "--api-key", help="The key a connected page pulls with. Default: `pictograph login`'s."
+        ),
+    ] = None,
+) -> None:
+    import webbrowser
+
+    from pictograph.local import Hub
+
+    with Hub(_home(), port=port, client=_client_factory(api_key)) as hub:
+        err_console.print(
+            f"Pictograph local: {hub.link} (Ctrl-C ends it).", soft_wrap=True, highlight=False
+        )
+        if not no_open:
+            with contextlib.suppress(Exception):
+                webbrowser.open(hub.link)
+        stop = threading.Event()
+        with contextlib.suppress(KeyboardInterrupt):
+            while not stop.wait(0.5):
+                pass
+        err_console.print("[dim]Ending...[/dim]")
+
+
+def _bench(
+    kind: str, name: str, *, source: str | None, seconds: float, file_rate: float, json_output: bool
+) -> None:
+    from pictograph.local._bundle import is_file_source
+    from pictograph.local._engine import EngineProcess, engine_command, run_args
+
+    home = _home()
+    bundle = home.bundle(kind, name)
+    chosen = _run_source(bundle, source, required=True)
+    if not is_file_source(chosen):
+        raise CliError(
+            "A bench reads a video file: name one with --source.",
+            exit_code=ExitCode.INVALID,
+            code="not_a_file",
+        )
+    engine = _check_runs_here(bundle)
+    scratch = Path(tempfile.mkdtemp(prefix="pictograph-local-bench-"))
+    said: list[dict[str, Any]] = []
+    stats: dict[str, Any] | None = None
+    try:
+        args = run_args(
+            bundle.dir,
+            source=chosen,
+            headless=True,
+            seconds=seconds,
+            file_rate=file_rate,
+            log_dir=scratch,
+            settings="none",  # a measure of the model: never a deployment's own cap or confidence
+        )
+        program, words = engine_command(
+            engine,
+            args,
+            accelerator=bundle.accelerator,
+            bundle_dir=bundle.dir,
+            log_dir=scratch,
+            source=chosen,
+            offline=home.offline,
+        )
+        process = EngineProcess(program, words)
+        err_console.print(f"Measuring {escape(bundle.name)} for {seconds:g} s...", soft_wrap=True)
+        try:
+            for line in process.lines():
+                if line.get("type") == "run_stats":
+                    stats = line
+                elif line.get("type") in ("run", "error"):
+                    said.append(line)
+                elif line.get("type") == "proof":
+                    _say_proof(line)
+        except KeyboardInterrupt:
+            process.close_stdin()
+        code = process.end(grace=10.0)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    ended = next(
+        (x for x in reversed(said) if x.get("type") == "run" and x.get("state") == "ended"), None
+    )
+    if ended is None or code not in (0, None):
+        raise _engine_failed(said, code, process.stderr_tail())
+    summary = _dict(ended.get("summary"))
+    latency = _dict(summary.get("latency_ms"))
+    result = {
+        "kind": bundle.kind,
+        "name": bundle.name,
+        "source": chosen,
+        "frames": summary.get("frames"),
+        "seconds": summary.get("seconds"),
+        "results_per_second": summary.get("results_per_second"),
+        "latency_ms": latency,
+        "times_ms": (stats or {}).get("times_ms"),
+        "engine": summary.get("engine"),
+        "models": summary.get("models"),
+    }
+    if json_output:
+        print_json(result)
+        return
+    rate = float(summary.get("results_per_second") or 0)
+    print_table(
+        [
+            {
+                "results/s": f"{rate:.1f}",
+                "frames": summary.get("frames"),
+                "seconds": f"{float(summary.get('seconds') or 0):.1f}",
+                "p50 ms": latency.get("p50"),
+                "p90 ms": latency.get("p90"),
+                "p99 ms": latency.get("p99"),
+                "max ms": latency.get("max"),
+            }
+        ],
+        title=f"{bundle.name} on {Path(str(chosen)).name}",
+    )
+
+
+_BENCH_HELP = (
+    "A throughput measure: it on a video file at the machine's whole rate, headless (its saved settings set aside); "
+    "prints its results a second and its capture-to-result latency."
+)
+
+
+def _bench_option(which: str) -> Any:
+    if which == "source":
+        return typer.Option(
+            "--source", "-s", help="A video file. Default: its saved source, when a file."
+        )
+    if which == "seconds":
+        return typer.Option("--seconds", min=1.0, help="How long it runs.")
+    if which == "file_rate":
+        return typer.Option(
+            "--file-rate",
+            min=1.0,
+            help="The file's frames a second (high: the machine's whole rate).",
+        )
+    return typer.Option("--json", help=JSON_HELP)
+
+
+@deployments_app.command("bench", help=_BENCH_HELP)
+def bench_deployment(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    source: Annotated[str | None, _bench_option("source")] = None,
+    seconds: Annotated[float, _bench_option("seconds")] = 10.0,
+    file_rate: Annotated[float, _bench_option("file_rate")] = 1000.0,
+    json_output: Annotated[bool, _bench_option("json")] = False,
+) -> None:
+    _bench(
+        "deployment",
+        name,
+        source=source,
+        seconds=seconds,
+        file_rate=file_rate,
+        json_output=json_output,
+    )
+
+
+@workflows_app.command("bench", help=_BENCH_HELP)
+def bench_workflow(
+    name: Annotated[str, typer.Argument(help="Its local name.")],
+    source: Annotated[str | None, _bench_option("source")] = None,
+    seconds: Annotated[float, _bench_option("seconds")] = 10.0,
+    file_rate: Annotated[float, _bench_option("file_rate")] = 1000.0,
+    json_output: Annotated[bool, _bench_option("json")] = False,
+) -> None:
+    _bench(
+        "workflow",
+        name,
+        source=source,
+        seconds=seconds,
+        file_rate=file_rate,
+        json_output=json_output,
+    )
+
+
+@deployments_app.command(
+    "delete", help="Delete one or more local deployments and their runs' logs."
+)
+def delete_deployment(
+    names: Annotated[list[str], typer.Argument(help="Their local names.")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt.")] = False,
+    keep_logs: Annotated[bool, typer.Option("--keep-logs", help="Keep its runs' logs.")] = False,
+) -> None:
+    _delete("deployment", names, yes=yes, keep_logs=keep_logs)
+
+
+@workflows_app.command("delete", help="Delete one or more local workflows and their runs' logs.")
+def delete_workflow(
+    names: Annotated[list[str], typer.Argument(help="Their local names.")],
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip the confirmation prompt.")] = False,
+    keep_logs: Annotated[bool, typer.Option("--keep-logs", help="Keep its runs' logs.")] = False,
+) -> None:
+    _delete("workflow", names, yes=yes, keep_logs=keep_logs)
+
+
+@app.command(
+    "cameras",
+    help="This machine's cameras: the index `--source camera:N` names, each camera's formats, and whether this "
+    "terminal may use them (asked, never opened).",
+)
+def cameras(json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False) -> None:
+    from pictograph.local._doctor import machine
+    from pictograph.local._engine import cameras as engine_cameras, find_engine, v4l2_cameras
+
+    found = engine_cameras(find_engine()) if machine()["apple_silicon"] else v4l2_cameras()
+    listed = found.get("cameras") or []
+    if json_output:
+        print_json(found)
+        return
+    rows = [
+        {
+            "source": "camera" if c.get("index") == 0 else f"camera:{c.get('index')}",
+            "name": c.get("name"),
+            "formats": ", ".join(str(f) for f in (c.get("formats") or [])[-4:]) or None,
+        }
+        for c in listed
+    ]
+    print_table(rows, title=f"Cameras ({len(rows)})", no_wrap=("source",))
+    access = found.get("access")
+    if access not in (None, "authorized"):
+        err_console.print(
+            f"[yellow]Camera access is {escape(str(access))}[/yellow]: allow this terminal in System Settings > "
+            "Privacy & Security > Camera.",
+            soft_wrap=True,
+        )
+
+
+@app.command(
+    "doctor",
+    help="What this machine can run: its chip, the engine, camera access, disk, its mode, an API key.",
+)
+def doctor(json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False) -> None:
+    from pictograph.local._doctor import checks
+
+    def api_key() -> bool:
+        from pictograph.cli._config import resolve_api_key
+
+        try:
+            return bool(resolve_api_key(None))
+        except Exception:
+            return False
+
+    home = _home()
+    found = checks(home.root, api_key=api_key)
+    failed = any(c["status"] == "fail" for c in found)
+    if json_output:
+        print_json({"ok": not failed, "home": str(home.root), "checks": found})
+    else:
+        print_table(
+            found,
+            columns=["check", "status", "detail"],
+            title="Pictograph local",
+            no_wrap=("check",),
+        )
+    if failed:
+        raise typer.Exit(int(ExitCode.FAILED))
+
+
+MODE_WORDS = {
+    "offline": "Offline: nothing leaves this machine, and only the models already on it run.",
+    "connected": "Connected: pulls, refreshes and your organization's registry reach the platform when you ask; runs "
+    "stay on this machine.",
+}
+
+
+@app.command(
+    "mode",
+    help="Offline or connected. Offline (air-gapped): nothing leaves this machine and only the models on it run. "
+    "Connected: pull and refresh from your organization when you ask. Without a value: the mode now.",
+)
+def mode(
+    value: Annotated[
+        str | None,
+        typer.Argument(help="offline or connected. Without it: the mode now.", show_default=False),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help=JSON_HELP)] = False,
+) -> None:
+    home = _home()
+    if value is not None:
+        home.set_mode(value.strip().lower())
+    now, locked = home.mode(), home.mode_lock()
+    if json_output:
+        print_json({"mode": now, "locked": locked is not None})
+        return
+    console.print(MODE_WORDS[now], soft_wrap=True, highlight=False)
+    if locked is not None:
+        console.print(f"[dim]Held {locked} by PICTOGRAPH_LOCAL_MODE.[/dim]", soft_wrap=True)

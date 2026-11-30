@@ -1,0 +1,538 @@
+"""A local bundle: what a run runs, in one folder (pictograph-local's README, "A bundle").
+
+::
+
+    bundle.json          {"version": 1, "kind", "name", "spec": "spec.json", "configs": "configs.json",
+                          "models": [{"name", "coreml", "compute_units", "precision", ...}], ...where it came from}
+    spec.json            PRT's session spec, compiled by the platform
+    configs.json         each model's config.json, in the spec's order
+    visualization.json   THE look's settings
+    settings.json        this machine's choices: {"confidence", "max_rate", "source", "camera_format",
+                         "log_budget_bytes"} - read by the engine as it starts and watched while it runs
+    models/<name>/       its Core ML program (model.mlpackage, compiled once to model.mlmodelc beside it)
+
+The engine reads ``bundle.json`` (its own keys; it ignores the rest), ``spec.json``, ``configs.json`` and the
+programs. A bundle the engine made (``pictograph-local-engine bundle --from-bench``) has no visualization.json or
+settings.json: it reads with the spec's look and the default settings.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+import secrets
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from pictograph.local._errors import LocalInputError, LocalNotFoundError
+from pictograph.local._names import LogNames
+from pictograph.local._records import Context
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+BUNDLE_VERSION = 1
+KINDS = ("deployment", "workflow")
+
+#: The engine's own log budget when none is set: 10 GiB of segments under a bundle's log directory.
+DEFAULT_LOG_BUDGET = 10 << 30
+#: The least budget the engine keeps (two of its 64 MiB segments): a smaller one is kept as this, as the engine does.
+MIN_LOG_BUDGET = 128 << 20
+
+SETTINGS_KEYS = ("confidence", "max_rate", "source", "camera_format", "log_budget_bytes")
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "confidence": None,
+    "max_rate": None,
+    "source": None,
+    "camera_format": None,
+    "log_budget_bytes": DEFAULT_LOG_BUDGET,
+}
+
+#: The longest local name (a folder's).
+MAX_NAME = 200
+_CAMERA = re.compile(r"^camera(?::(\d+))?$")
+_STREAM_SCHEMES = ("rtsp://", "rtsps://")
+#: C0 and C1 control characters and DEL: never in a source, a camera format or a word a service runs with (a line
+#: break or a NUL there would end a line of a systemd unit).
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def check_kind(kind: str) -> str:
+    if kind not in KINDS:
+        raise LocalInputError(
+            f"A bundle is a deployment's or a workflow's, not {kind!r}.", code="invalid_kind"
+        )
+    return kind
+
+
+def check_name(name: str) -> str:
+    """A local name, as a folder takes it: not empty, no path separator, no control character, not hidden."""
+    n = name.strip() if isinstance(name, str) else ""
+    if (
+        not n
+        or n in (".", "..")
+        or n.startswith(".")
+        or len(n) > MAX_NAME
+        or any(c in n for c in "/\\")
+        or any(ord(c) < 32 or ord(c) == 127 for c in n)
+    ):
+        raise LocalInputError(
+            f"{name!r} cannot be a local name: up to {MAX_NAME} characters, no '/' or '\\', not starting with '.'.",
+            code="invalid_name",
+            fix="Pass --name with another name.",
+        )
+    return n
+
+
+def default_name(platform_name: str) -> str:
+    """The local name a pulled bundle takes by default: its platform name, a path separator in it made a '-'."""
+    n = re.sub(r"[/\\]+", "-", platform_name or "").strip().strip("-").strip()
+    n = "".join(c for c in n if ord(c) >= 32 and ord(c) != 127)
+    return check_name(n.lstrip("."))
+
+
+def check_source(source: str | None, *, must_exist: bool = True) -> str | None:
+    """A run's source: ``camera``, ``camera:N``, an ``rtsp://`` URL or a video file (made absolute)."""
+    if source is None:
+        return None
+    s = source.strip() if isinstance(source, str) else ""
+    if not s:
+        raise LocalInputError(
+            "Name a source: camera, camera:N, rtsp://... or a file.", code="invalid_source"
+        )
+    if len(s) > 4096:
+        raise LocalInputError("A source is at most 4096 characters.", code="invalid_source")
+    if _CONTROL.search(s):
+        raise LocalInputError(
+            "A source holds no control characters (a line break, a tab, a NUL).",
+            code="invalid_source",
+        )
+    if _CAMERA.match(s):
+        return s
+    if s.lower().startswith(_STREAM_SCHEMES):
+        try:
+            parts = urlsplit(s)
+            ok = bool(parts.hostname) and not any(c.isspace() for c in s)
+            parts.port  # noqa: B018 - a port that is no number raises here
+        except ValueError:
+            ok = False
+        if not ok:
+            raise LocalInputError(
+                f"{s!r} is not a stream's address: rtsp://host[:port]/path.",
+                code="invalid_source",
+            )
+        return s
+    if "://" in s:
+        raise LocalInputError(
+            f"{s!r} is not a source Pictograph local reads: camera, camera:N, rtsp://... or a file.",
+            code="invalid_source",
+        )
+    path = Path(s).expanduser()
+    if must_exist and not path.is_file():
+        raise LocalInputError(f"There is no file at {path}.", code="invalid_source")
+    return str(path.resolve()) if path.exists() else str(path)
+
+
+def is_file_source(source: str | None) -> bool:
+    return bool(source) and not _CAMERA.match(str(source)) and "://" not in str(source)
+
+
+def check_settings(patch: Any) -> dict[str, Any]:
+    """A change to a bundle's settings, checked: only the known keys, each a value it takes (null: the default)."""
+    if not isinstance(patch, dict):
+        raise LocalInputError("`settings` is an object.", code="invalid_settings")
+    unknown = sorted(set(patch) - set(SETTINGS_KEYS))
+    if unknown:
+        raise LocalInputError(
+            f"Unknown setting(s) {', '.join(map(repr, unknown))}: a bundle's settings are "
+            f"{', '.join(SETTINGS_KEYS)}.",
+            code="invalid_settings",
+        )
+    out: dict[str, Any] = {}
+    for key, value in patch.items():
+        if value is None:
+            out[key] = DEFAULT_SETTINGS[key]
+            continue
+        if key == "confidence":
+            if isinstance(value, bool) or not isinstance(value, int | float) or not 0 <= value <= 1:
+                raise LocalInputError(
+                    "`confidence` is between 0 and 1, or null.", code="invalid_settings"
+                )
+            out[key] = float(value)
+        elif key == "max_rate":
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not 0 < value <= 10_000
+            ):
+                raise LocalInputError(
+                    "`max_rate` is results a second, more than 0 (at most 10000), or null.",
+                    code="invalid_settings",
+                )
+            out[key] = float(value)
+        elif key == "source":
+            if not isinstance(value, str):
+                raise LocalInputError("`source` is text, or null.", code="invalid_settings")
+            out[key] = check_source(value)
+        elif key == "camera_format":
+            from pictograph.local._engine import camera_format
+
+            if not isinstance(value, str):
+                raise LocalInputError("`camera_format` is text, or null.", code="invalid_settings")
+            try:
+                out[key] = camera_format(value)
+            except ValueError as e:
+                raise LocalInputError(str(e), code="invalid_settings") from e
+        else:
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise LocalInputError(
+                    "`log_budget_bytes` is a whole number of bytes, more than 0, or null.",
+                    code="invalid_settings",
+                )
+            # The engine keeps at least two of its segments whatever it is given: what is saved is what it keeps (the
+            # page offers 0.1 GB, under that floor).
+            out[key] = max(value, MIN_LOG_BUDGET)
+    return out
+
+
+def settings_problem(values: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The first of ``values`` an engine would refuse - ``(key, what it takes)`` - or None. The engines' own reading of
+    settings.json (LOCKSTEP the CUDA engine's ``settings.parse`` and the Apple engine's ``LocalSettings``): a number for
+    ``confidence`` (0 to 1), ``max_rate`` (more than 0, at most 10000) and ``log_budget_bytes`` (a whole number, at
+    least 1); text for ``source`` and ``camera_format`` (WIDTHxHEIGHT@RATE); null for any of them. A file of the
+    engine's own is never refused here for what only a change is held to (a source that must exist)."""
+
+    def number(key: str) -> float | None:
+        value = values.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            return math.nan
+        return float(value)
+
+    confidence = number("confidence")
+    if confidence is not None and not 0 <= confidence <= 1:
+        return "confidence", "between 0 and 1, or null"
+    max_rate = number("max_rate")
+    if max_rate is not None and not 0 < max_rate <= 10_000:
+        return "max_rate", "results a second, more than 0, or null"
+    for key in ("source", "camera_format"):
+        value = values.get(key)
+        if value is not None and not isinstance(value, str):
+            return key, "text, or null"
+    words = values.get("camera_format")
+    if words:
+        from pictograph.local._engine import camera_format
+
+        try:
+            camera_format(str(words))
+        except ValueError:
+            return "camera_format", "WIDTHxHEIGHT@RATE (1280x720@30), either part alone, or null"
+    budget = number("log_budget_bytes")
+    if budget is not None and not (
+        math.isfinite(budget) and budget >= 1 and budget == round(budget)
+    ):
+        return "log_budget_bytes", "a whole number of bytes, or null"
+    return None
+
+
+#: Each setting as ``update --reset`` names it.
+_RESET_WORDS = {
+    "confidence": "confidence",
+    "max_rate": "max-rate",
+    "source": "source",
+    "camera_format": "camera-format",
+    "log_budget_bytes": "log-budget",
+}
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def write_json(path: Path, value: Any) -> None:
+    """``value`` written to ``path`` whole or not at all, readable by this user alone: :func:`write_private`."""
+    write_private(path, (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """``data`` written to ``path`` whole or not at all (a temporary file renamed over it), the file readable and
+    writable by this user alone (0600): a source's address can carry a camera's password."""
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    try:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(data)
+        tmp.replace(path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise LocalInputError(f"{path} cannot be read: {e}", code="unreadable_bundle") from e
+
+
+class Bundle:
+    """One local bundle (a deployment's or a workflow's), read from its folder."""
+
+    def __init__(self, directory: Path, kind: str, name: str, manifest: dict[str, Any]) -> None:
+        self.dir = directory
+        self.kind = kind
+        self.name = name
+        self.manifest = manifest
+
+    def __repr__(self) -> str:
+        return f"Bundle({self.kind!r}, {self.name!r})"
+
+    @classmethod
+    def load(cls, directory: Path, kind: str) -> Bundle:
+        manifest = read_json(directory / "bundle.json")
+        if manifest is None:
+            raise LocalNotFoundError(
+                f"There is no local {kind} named {directory.name!r}.",
+                fix=f"`pictograph local {kind}s list` shows what is here.",
+            )
+        if not isinstance(manifest, dict):
+            raise LocalInputError(
+                f"{directory / 'bundle.json'} is not a bundle.", code="unreadable_bundle"
+            )
+        return cls(directory, kind, directory.name, manifest)
+
+    # ------------------------------------------------------------------------------------------------ its parts
+
+    @property
+    def version(self) -> Any:
+        return self.manifest.get("version")
+
+    @property
+    def accelerator(self) -> str:
+        """Where it runs: ``apple`` (a bundle the engine made names none: it runs on Apple silicon) or ``cuda``."""
+        found = self.manifest.get("accelerator")
+        return found if isinstance(found, str) and found else "apple"
+
+    @property
+    def models(self) -> list[dict[str, Any]]:
+        found = self.manifest.get("models")
+        return [m for m in found if isinstance(m, dict)] if isinstance(found, list) else []
+
+    @property
+    def precision(self) -> str | None:
+        found = self.manifest.get("precision")
+        if isinstance(found, str) and found:
+            return found
+        for m in self.models:
+            if isinstance(m.get("precision"), str) and m["precision"]:
+                return str(m["precision"])
+        return None
+
+    @property
+    def source(self) -> dict[str, Any]:
+        """What it was made from - ``{type, id, name}``, each null for a bundle the engine made."""
+        found = self.manifest.get("source")
+        found = found if isinstance(found, dict) else {}
+        return {"type": found.get("type"), "id": found.get("id"), "name": found.get("name")}
+
+    @property
+    def pulled_at(self) -> str | None:
+        found = self.manifest.get("pulled_at")
+        return found if isinstance(found, str) else None
+
+    def spec(self) -> dict[str, Any]:
+        found = read_json(self.dir / str(self.manifest.get("spec") or "spec.json"))
+        return found if isinstance(found, dict) else {}
+
+    def configs(self) -> list[dict[str, Any]]:
+        found = read_json(self.dir / str(self.manifest.get("configs") or "configs.json"))
+        return [c for c in found if isinstance(c, dict)] if isinstance(found, list) else []
+
+    def visualization(self) -> dict[str, Any] | None:
+        """THE look's settings: visualization.json, else the spec's own (a bundle the engine made)."""
+        found = read_json(self.dir / "visualization.json")
+        if isinstance(found, dict):
+            return found
+        look = ((self.spec().get("outputs") or {}).get("visualization")) or {}
+        if not isinstance(look, dict) or not look:
+            return None
+        return {k: look[k] for k in ("draw", "class_seed", "class_colors") if k in look}
+
+    @property
+    def inference_config(self) -> dict[str, Any] | None:
+        found = self.manifest.get("inference_config")
+        return found if isinstance(found, dict) else None
+
+    def read_settings(self) -> tuple[dict[str, Any] | None, str | None]:
+        """``settings.json`` as the engines read it: ``(its object, None)``; ``(None, None)`` when there is none;
+        ``(None, why)`` when it cannot be read (not JSON - an editor's half-saved file - not an object, unreadable)."""
+        path = self.dir / "settings.json"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None, None
+        except (OSError, ValueError) as e:
+            return None, f"{path} cannot be read: {e}"
+        try:
+            found = json.loads(text)
+        except ValueError as e:
+            return None, f"{path} is not JSON: {e}"
+        if not isinstance(found, dict):
+            return None, f"{path} is not a JSON object"
+        return found, None
+
+    def settings(self) -> dict[str, Any]:
+        """This machine's choices for its runs, each null for the default (log_budget_bytes: the engine's 10 GiB) -
+        every default when settings.json cannot be read, so the page, ``update`` and a refresh still work and can fix it
+        (:meth:`settings_error` says why; the engine refuses such a file in its own words and runs nothing on it)."""
+        found, _why = self.read_settings()
+        out = dict(DEFAULT_SETTINGS)
+        if found is not None:
+            out.update({k: found[k] for k in SETTINGS_KEYS if k in found})
+        if out.get("log_budget_bytes") is None:
+            out["log_budget_bytes"] = DEFAULT_LOG_BUDGET
+        return out
+
+    def settings_error(self) -> str | None:
+        """Why the engine would refuse this bundle's settings.json - it cannot be read, or holds a value no engine
+        takes - or None: what to say beside :meth:`settings`, which reads such a file as the defaults."""
+        found, why = self.read_settings()
+        if why is not None or found is None:
+            return why
+        problem = settings_problem({k: found.get(k) for k in SETTINGS_KEYS})
+        if problem is None:
+            return None
+        key, takes = problem
+        return f"{self.dir / 'settings.json'}: {key} is {takes}, not {found.get(key)!r}"
+
+    def update_settings(self, patch: Any) -> dict[str, Any]:
+        """The settings with ``patch`` applied (each value checked: :func:`check_settings`), written whole. A file that
+        cannot be read is started again from the defaults; a value already in it that no engine takes - it would make
+        the engine refuse the whole file, this change with it - is refused, unless ``patch`` sets or resets it."""
+        changes = check_settings(patch)
+        merged = {**self.settings(), **changes}
+        problem = settings_problem({k: v for k, v in merged.items() if k not in changes})
+        if problem is not None:
+            key, takes = problem
+            raise LocalInputError(
+                f"{self.name}'s settings.json says {key} is {merged[key]!r}, and {key} is {takes}: the engine would "
+                f"refuse the whole file. Set {key} in this change too, or put it back to its default.",
+                code="invalid_settings",
+                fix=f"`pictograph local {self.kind}s update {self.name} --reset {_RESET_WORDS[key]}` puts it back "
+                "to its default.",
+            )
+        write_json(self.dir / "settings.json", merged)
+        return merged
+
+    def classes(self) -> list[dict[str, Any]]:
+        """Its classes in THE look's order, each with its colour (none when the look names none)."""
+        look = self.visualization() or {}
+        colors = _dict(look.get("class_colors"))
+        order: list[str] = [c for c in (look.get("class_seed") or []) if isinstance(c, str)]
+        for config in self.configs():
+            for c in _dict(config.get("_pictograph")).get("class_names") or []:
+                if isinstance(c, str) and c not in order:
+                    order.append(c)
+        for c in colors:
+            if isinstance(c, str) and c not in order:
+                order.append(c)
+        return [
+            {"name": c, "color": colors.get(c) if isinstance(colors.get(c), str) else None}
+            for c in order
+        ]
+
+    def names(self) -> LogNames:
+        """A workflow's names for its events and measures (its log's ``event_names`` and rule values' words)."""
+        return LogNames.of(self.manifest.get("events"), self.manifest.get("measures"))
+
+    def context(self) -> Context:
+        """What its log's records say beyond their rows: its name, its model's version and precision (a workflow's:
+        each model's), its events' and measures' names."""
+        names = self.names()
+        models = self.models
+        first = models[0] if models else {}
+        version, precision = first.get("version"), first.get("precision")
+        return Context(
+            deployment=self.name if self.kind == "deployment" else None,
+            workflow=self.name if self.kind == "workflow" else None,
+            model_version=version
+            if isinstance(version, int) and not isinstance(version, bool)
+            else None,
+            model_precision=precision if isinstance(precision, str) else None,
+            models={
+                str(m["name"]): {"version": m.get("version"), "precision": m.get("precision")}
+                for m in models
+                if m.get("name")
+            },
+            event_names=dict(names.events),
+            measure_names=dict(names.measures),
+            own_measure=dict(names.own_measure),
+        )
+
+    def model_summaries(self) -> list[dict[str, Any]]:
+        configs = self.configs()
+        out = []
+        for i, m in enumerate(self.models):
+            block = _dict(configs[i].get("_pictograph")) if i < len(configs) else {}
+            out.append(
+                {
+                    "name": m.get("name"),
+                    "model_type": m.get("model_type") or block.get("model_type"),
+                    "architecture": m.get("architecture") or block.get("architecture"),
+                    "version": m.get("version"),
+                    "precision": m.get("precision"),
+                    "compute_units": m.get("compute_units"),
+                }
+            )
+        return out
+
+    # ------------------------------------------------------------------------------------------------ as the hub says it
+
+    def summary(self, *, running: bool = False) -> dict[str, Any]:
+        """``Summary``: what it is, where it came from, its models, and whether a session of it is open."""
+        return {
+            "kind": self.kind,
+            "name": self.name,
+            "accelerator": self.accelerator,
+            "precision": self.precision,
+            "pulled_at": self.pulled_at,
+            "source": self.source,
+            "models": self.model_summaries(),
+            "running": running,
+        }
+
+    def detail(self, *, running: bool = False) -> dict[str, Any]:
+        """``Summary`` + its classes, THE look, its inference defaults and this machine's settings."""
+        return {
+            **self.summary(running=running),
+            "classes": self.classes(),
+            "visualization": self.visualization(),
+            "inference_config": self.inference_config,
+            "settings": self.settings(),
+        }
+
+
+__all__ = [
+    "BUNDLE_VERSION",
+    "DEFAULT_LOG_BUDGET",
+    "DEFAULT_SETTINGS",
+    "KINDS",
+    "MIN_LOG_BUDGET",
+    "SETTINGS_KEYS",
+    "Bundle",
+    "check_kind",
+    "check_name",
+    "check_settings",
+    "check_source",
+    "default_name",
+    "is_file_source",
+    "read_json",
+    "settings_problem",
+    "write_json",
+]
