@@ -1,0 +1,765 @@
+"""Pictograph local's engine: finding it, asking it what it is, and running it (pictograph-local's README, "The
+engine").
+
+Where it is: ``PICTOGRAPH_LOCAL_ENGINE`` (the path of ``pictograph-local-engine``), else the engine a companion
+package installs (ROADMAP Program P, P7: the macOS engine as a platform wheel - :func:`companion_engine`, nothing
+until it ships), else :class:`EngineNotFoundError`.
+
+How it runs: one process per running bundle, its stdin a pipe the CLI holds open (``--exit-on-stdin-close``: the
+engine ends when the CLI does, however it ends), in its own process group (Ctrl-C reaches the CLI, which ends the
+engine by closing that pipe, so the run's log and summary are written whole). Its server's token goes in its
+environment (``PICTOGRAPH_LOCAL_TOKEN``), never its arguments: every process of the machine can read arguments.
+It says what it does as one JSON object a line on stdout: ``ready``, ``run``, ``run_stats``, ``frame``, ``error``.
+
+A CUDA bundle's engine is the CUDA engine's image (pictograph-local's README, "The CUDA engine": PRT on DeepStream
+behind the same words, lines and socket), run by Docker on the machine's NVIDIA GPU: :func:`engine_command` turns the
+engine's own words into ``docker run`` ones (:func:`cuda_words`) - the container run as the calling user with no
+capability and a read-only root, on Docker's own network with only its server's port published on this machine's
+loopback, and given only what its run opens: the bundle (read-only), the run's log folder, PRT's plan cache (a volume of
+the user's own), a file source's folder (read-only) or a camera's own device. The token and the source travel by name
+alone, their values in Docker's own environment: an argument is visible to every user of the machine.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import functools
+import importlib
+import ipaddress
+import json
+import os
+import queue
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
+
+from pictograph.local._errors import EngineError, EngineNotFoundError
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+ENGINE_ENV = "PICTOGRAPH_LOCAL_ENGINE"
+TOKEN_ENV = "PICTOGRAPH_LOCAL_TOKEN"  # noqa: S105 - the variable's name, not a token
+#: A CUDA run's source, by name alone in Docker's words and its value in Docker's environment (the CUDA engine reads it
+#: when its words name no ``--source``): a stream's address can carry a camera's password.
+SOURCE_ENV = "PICTOGRAPH_LOCAL_SOURCE"
+#: Where the CUDA engine's server listens inside its container: every interface of the container's own network, so the
+#: port Docker publishes on this machine's loopback reaches it (its Host and token checks unchanged). Unset, 127.0.0.1.
+LISTEN_ENV = "PICTOGRAPH_LOCAL_LISTEN"
+#: The name this machine's loopback is reached by from the container, for a stream on it (``rtsp://127.0.0.1:8554/``):
+#: Docker's host gateway.
+LOOPBACK_ENV = "PICTOGRAPH_LOCAL_LOOPBACK"
+HOST_GATEWAY = "host.docker.internal"
+ENGINE_NAME = "pictograph-local-engine"
+
+#: The CUDA engine's image (pictograph-local/cuda/Dockerfile), published on GitHub's registry: its version's tag AND its
+#: digest, so an install runs exactly the image this SDK was proven with (a tag can be pushed again; a digest cannot).
+#: An engine image release is a new image and this pin in ONE commit (local rule 18). PICTOGRAPH_LOCAL_CUDA_IMAGE
+#: names another (a build of your own).
+CUDA_IMAGE_ENV = "PICTOGRAPH_LOCAL_CUDA_IMAGE"
+CUDA_IMAGE_DEFAULT = (
+    "ghcr.io/pictograph-io/pictograph-local-cuda:0.1.0"
+    "@sha256:69f4ad5e52edd1859dde6940b92b9361a56496c93ae127717bb8e8e6e1baa5c0"
+)
+#: Docker's path (``PICTOGRAPH_LOCAL_DOCKER``), else ``docker`` on the PATH.
+DOCKER_ENV = "PICTOGRAPH_LOCAL_DOCKER"
+#: PRT's TensorRT plans (and GStreamer's registry beside them), built once on the machine's GPU and kept across runs and
+#: image updates: a volume of each user's own (:func:`plan_volume`), as the container runs as that user.
+PLAN_VOLUME = "pictograph-local-plans"
+PLAN_CACHE = "/var/cache/pictograph-prt"
+#: What the engine writes that is no mount - its work folder (the image's PICTOGRAPH_LOCAL_WORK), its libraries'
+#: caches - goes to a tmpfs: the container's root is read-only.
+SCRATCH = "/tmp"  # noqa: S108 - the container's own scratch, a tmpfs of its own
+SCRATCH_OPTIONS = "rw,nosuid,nodev,noexec,mode=1777"
+#: Where a machine's device files are (a test's own).
+DEV = Path("/dev")
+#: The NVIDIA device files the container's GPU is reached through - a discrete GPU's, a Jetson's - whose groups the
+#: calling user's own are checked against (a Jetson's are its ``video`` group's alone).
+GPU_DEVICES = ("nvidia*", "nvhost-*", "nvmap", "nvgpu/*/*")
+
+#: How long ``version`` / ``cameras`` may take.
+QUERY_TIMEOUT_S = 30.0
+#: How long an engine has to end after its stdin closes (it seals its log and writes its run's summary), then after
+#: SIGTERM, before it is killed.
+END_GRACE_S = 15.0
+
+
+#: The companion package's module: the macOS engine as a platform wheel (``pictograph-local-engine``, built by
+#: pictograph-local/wheel/build_apple_wheel.py), whose ``engine_path()`` names the binary.
+COMPANION_MODULE = "pictograph_local_engine"
+
+
+def companion_engine() -> Path | None:
+    """The engine the companion package installs (``pip install 'pictograph[local]'`` on a Mac; ROADMAP Program P,
+    P7); None when it is not installed or names no program."""
+    try:
+        module = importlib.import_module(COMPANION_MODULE)
+    except ImportError:
+        return None
+    named = getattr(module, "engine_path", None)
+    if not callable(named):
+        return None
+    path = Path(named())
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def find_engine() -> Path:
+    """The engine's path: ``PICTOGRAPH_LOCAL_ENGINE``, else the companion package's; :class:`EngineNotFoundError` when
+    neither names one."""
+    named = os.environ.get(ENGINE_ENV, "").strip()
+    if named:
+        path = Path(named).expanduser()
+        if not path.is_file():
+            raise EngineNotFoundError(
+                f"{ENGINE_ENV} names {path}, which is not a file.",
+                fix=f"Point {ENGINE_ENV} at {ENGINE_NAME}.",
+            )
+        if not os.access(path, os.X_OK):
+            raise EngineNotFoundError(
+                f"{ENGINE_ENV} names {path}, which cannot be run.", fix=f"chmod +x {path}"
+            )
+        return path
+    found = companion_engine()
+    if found is not None:
+        return found
+    raise EngineNotFoundError(
+        "Pictograph local's engine is not installed.",
+        fix=f"Set {ENGINE_ENV} to the path of {ENGINE_NAME}.",
+    )
+
+
+def find_docker() -> Path:
+    """Docker's path, for a CUDA bundle's engine; :class:`EngineNotFoundError` when it is not here."""
+    named = os.environ.get(DOCKER_ENV, "").strip() or shutil.which("docker")
+    if not named or not Path(named).expanduser().is_file():
+        raise EngineNotFoundError(
+            "A CUDA bundle runs in Docker, which is not installed here.",
+            fix="Install Docker and the NVIDIA Container Toolkit.",
+        )
+    return Path(named).expanduser()
+
+
+#: Where NVIDIA's Linux for Tegra names its release: a Jetson (JetPack). Read by :func:`jetson_release`.
+TEGRA_RELEASE = Path("/etc/nv_tegra_release")
+#: The Argus camera daemon's socket on a Jetson: a CSI camera (``nvarguscamerasrc``) reaches the ISP through it.
+ARGUS_SOCKET = Path("/tmp/argus_socket")  # noqa: S108 - the system's own path on a Jetson, never written here
+#: Who the Argus socket belongs to: the daemon, root (a test's own uid).
+ARGUS_OWNER = 0
+
+
+def argus_socket() -> Path | None:
+    """The Argus daemon's socket - when ``lstat`` finds a socket at its path owned by root, the daemon's - else None:
+    never one reached through a link (Docker mounts what a link points at), never anything else at its path."""
+    try:
+        found = os.lstat(ARGUS_SOCKET)
+    except OSError:
+        return None
+    return ARGUS_SOCKET if stat.S_ISSOCK(found.st_mode) and found.st_uid == ARGUS_OWNER else None
+
+
+def jetson_release() -> str | None:
+    """This machine's L4T release when it is a Jetson (``R36.4.0``), else None. A Jetson's GPU is part of the chip:
+    no ``nvidia-smi`` on older JetPack, Docker reaches it with ``--runtime nvidia``."""
+    try:
+        first = TEGRA_RELEASE.read_text(errors="replace").splitlines()[0]
+    except (OSError, IndexError):
+        return None
+    found = re.search(r"R(\d+)\s*\(release\),\s*REVISION:\s*([\d.]+)", first)
+    return (
+        f"R{found.group(1)}.{found.group(2)}" if found else (first.strip("# ").strip() or "unknown")
+    )
+
+
+def cuda_image() -> str:
+    """The CUDA engine's image: ``PICTOGRAPH_LOCAL_CUDA_IMAGE``, else :data:`CUDA_IMAGE_DEFAULT`."""
+    return os.environ.get(CUDA_IMAGE_ENV, "").strip() or CUDA_IMAGE_DEFAULT
+
+
+_CAMERA_SOURCE = re.compile(r"camera(?::(\d+))?")
+
+
+def on_loopback(source: str) -> bool:
+    """Whether a stream's address names this machine's own loopback (``localhost``, ``127.0.0.0/8``, ``::1``). LOCKSTEP
+    the CUDA engine's ``spec.on_loopback``, which opens such a stream through the host gateway this one gives it."""
+    try:
+        host = (urlsplit(source).hostname or "").lower()
+    except ValueError:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class Reach:
+    """What a CUDA engine's container may open beyond its bundle, fixed as the container starts: a file source's folder
+    (read-only) - or the file alone, where its folder holds more than videos (the home folder, the local home) - a
+    camera's own device, and Docker's host gateway for a stream on this machine's loopback. A source a container does
+    not reach is opened by a container of its own (the hub starts one: :meth:`covers`)."""
+
+    mount: Path | None = None
+    device: Path | None = None
+    loopback: bool = False
+
+    @classmethod
+    def of(cls, source: str | None, *, holds: Sequence[Path | None] = ()) -> Reach:
+        """What ``source`` needs (its checked words: a file's path absolute). ``holds``: the folders the container is
+        given already (the bundle, the run's log): a file in a folder holding one of them is mounted alone."""
+        if not source:
+            return cls()
+        camera = _CAMERA_SOURCE.fullmatch(source)
+        if camera:
+            return cls(device=DEV / f"video{int(camera.group(1) or 0)}")
+        if "://" in source:
+            return cls(loopback=on_loopback(source))
+        file = Path(source).expanduser().resolve()
+        folder = file.parent
+        home = Path.home().resolve()
+        held = [h.resolve() for h in holds if h is not None]
+        wide = (
+            folder == home
+            or folder in home.parents
+            or any(folder == h or folder in h.parents for h in held)
+        )
+        return cls(mount=file if wide else folder)
+
+    def covers(self, other: Reach) -> bool:
+        """Whether a container given this reach opens what ``other`` needs."""
+        if other.device is not None and other.device != self.device:
+            return False
+        if other.loopback and not self.loopback:
+            return False
+        if other.mount is not None:
+            if self.mount is None:
+                return False
+            return other.mount == self.mount or self.mount in other.mount.parents
+        return True
+
+
+@dataclass(frozen=True)
+class EngineCommand:
+    """What starts a bundle's engine: the program (the Apple engine, or Docker), its words, and what goes in its
+    environment beside the token (a CUDA run's source: never an argument)."""
+
+    program: Path
+    args: list[str]
+    env: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def argv(self) -> list[str]:
+        return [str(self.program), *self.args]
+
+
+def plan_volume(uid: int | None = None) -> str:
+    """The calling user's plan volume: ``pictograph-local-plans-<uid>`` - a plan another user's container wrote is never
+    loaded by this user's runs."""
+    return f"{PLAN_VOLUME}-{os.getuid() if uid is None else uid}"
+
+
+def free_port() -> int:
+    """A port of this machine's loopback no one listens on now (the CUDA engine's server is published on it)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@functools.lru_cache(maxsize=8)
+def docker_rootless(docker: str) -> bool:
+    """Whether ``docker`` talks to a rootless daemon (Docker's rootless mode, or Podman's), whose containers' root is the
+    calling user - the CUDA engine then runs as that root - where a daemon run by root is given the caller's own uid and
+    gid. Asked once a process (``docker info``); a daemon that does not answer is taken as root's."""
+    try:
+        done = subprocess.run(  # noqa: S603 - Docker, found as every run finds it, and fixed words
+            [docker, "info", "--format", "{{json .}}"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+        info = json.loads(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    if not isinstance(info, dict):
+        return False
+    options = info.get("SecurityOptions")
+    if isinstance(options, list) and any("name=rootless" in str(o) for o in options):
+        return True
+    host = info.get("host")  # Podman's own shape
+    security = host.get("security") if isinstance(host, dict) else None
+    return isinstance(security, dict) and security.get("rootless") is True
+
+
+def device_groups(devices: Iterable[Path]) -> list[int]:
+    """The groups of ``devices`` the calling user is in (but root's and the user's own): what the container is given
+    beside the user's uid and gid, so it opens what the user opens - and nothing more."""
+    mine = set(os.getgroups()) - {0, os.getgid()}
+    found: set[int] = set()
+    for device in devices:
+        try:
+            gid = device.stat().st_gid
+        except OSError:
+            continue
+        if gid in mine:
+            found.add(gid)
+    return sorted(found)
+
+
+def _mount(kind: str, source: Path | str, target: Path | str, *, readonly: bool = False) -> str:
+    """A ``--mount`` value: Docker reads it as CSV, so a ``:`` in a path is only a character, and a field holding a comma
+    or a quote is quoted."""
+    fields = [f"type={kind}", f"src={source}", f"dst={target}", *(["readonly"] if readonly else [])]
+    return ",".join(
+        '"' + f.replace('"', '""') + '"' if any(c in f for c in ',"') else f for f in fields
+    )
+
+
+def _taken(args: Sequence[str], flag: str) -> tuple[list[str], str | None]:
+    """``args`` without ``flag`` and its value, and that value (None when not given)."""
+    out: list[str] = []
+    value: str | None = None
+    rest = iter(args)
+    for word in rest:
+        if word == flag:
+            value = next(rest, None)
+        else:
+            out.append(word)
+    return out, value
+
+
+def cuda_words(
+    args: Sequence[str],
+    *,
+    bundle_dir: Path,
+    log_dir: Path | None = None,
+    source: str | None = None,
+    reach: Reach | None = None,
+    image: str | None = None,
+    offline: bool = False,
+    container: str | None = None,
+    rootless: bool = False,
+) -> tuple[list[str], dict[str, str]]:
+    """``docker run`` words for the CUDA engine running ``args`` (the engine's own words), and what goes in Docker's
+    environment for them. The container:
+
+    - runs as the calling user (``--user`` its uid and gid, and the groups of its devices the user is in; a rootless
+      daemon's root is the user already), with no capability, no privilege gained, and a read-only root (a tmpfs for
+      what it writes that is no mount: PICTOGRAPH_LOCAL_WORK, its libraries' caches);
+    - is on Docker's own network: a server's port (``--port``; 0 is a free one of this machine's, chosen here) is
+      published on this machine's loopback alone, the engine listening on its container's every interface
+      (``PICTOGRAPH_LOCAL_LISTEN``) so that port reaches it; PRT's own sockets stay inside the container;
+    - is given what its run opens and nothing else: the bundle (read-only) and the log folder at their own paths, PRT's
+      plans in the user's own volume, and for the source (``reach``, else the words' own ``--source``, else ``source``)
+      a file's folder read-only (:class:`Reach`), a camera's own device (its stable names read-only, the Argus socket on
+      a Jetson), or the host gateway for a stream on this machine's loopback;
+    - takes the token and the source by name alone, their values in Docker's environment (``-e NAME``): the source is
+      taken out of the engine's words, which the engine reads back from ``PICTOGRAPH_LOCAL_SOURCE``.
+
+    ``container``: a service's run - its container named (the service stops and clears it by that name) and given no
+    stdin (nothing holds it: the service manager does). ``offline``: Docker never pulls the image."""
+    engine, named = _taken(args, "--source")
+    env = {SOURCE_ENV: named} if named else {}
+    reach = reach if reach is not None else Reach.of(named or source, holds=(bundle_dir, log_dir))
+    jetson = jetson_release() is not None
+    words = ["run", *(["--pull", "never"] if offline else []), "--rm"]
+    words += ["--name", container] if container else ["-i"]
+    gpu_devices = [d for pattern in GPU_DEVICES for d in sorted(DEV.glob(pattern))]
+    if rootless:
+        words += ["--user", "0:0"]
+    else:
+        words += ["--user", f"{os.getuid()}:{os.getgid()}"]
+        for gid in device_groups([*gpu_devices, *([reach.device] if reach.device else [])]):
+            words += ["--group-add", str(gid)]
+    words += ["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]
+    words += ["--tmpfs", f"{SCRATCH}:{SCRATCH_OPTIONS}"]
+    # a Jetson's GPU is part of its chip: the NVIDIA runtime mounts its devices (``--gpus all`` names a discrete one)
+    words += ["--runtime", "nvidia"] if jetson else ["--gpus", "all"]
+    if engine[:1] == ["run"] and "--headless" not in engine:
+        engine, given = _taken(engine, "--port")
+        port = int(given) if given and given.isdigit() and int(given) > 0 else free_port()
+        engine += ["--port", str(port)]
+        words += ["-p", f"127.0.0.1:{port}:{port}", "-e", f"{LISTEN_ENV}=0.0.0.0", "-e", TOKEN_ENV]
+    if reach.loopback:
+        words += [
+            "--add-host",
+            f"{HOST_GATEWAY}:host-gateway",
+            "-e",
+            f"{LOOPBACK_ENV}={HOST_GATEWAY}",
+        ]
+    if named:
+        words += ["-e", SOURCE_ENV]
+    words += ["--mount", _mount("bind", bundle_dir, bundle_dir, readonly=True)]
+    words += ["--mount", _mount("volume", plan_volume(), PLAN_CACHE)]
+    if log_dir is not None:
+        words += ["--mount", _mount("bind", log_dir, log_dir)]
+    if reach.mount is not None:
+        words += ["--mount", _mount("bind", reach.mount, reach.mount, readonly=True)]
+    if reach.device is not None:
+        words += ["--device", str(reach.device)]
+        if (DEV / "v4l").is_dir():
+            # the cameras' stable names (by-id, by-path: links alone, no device): a camera is reopened through the one
+            # it had at its first opening, never whatever its number names after a replug
+            words += ["--mount", _mount("bind", DEV / "v4l", DEV / "v4l", readonly=True)]
+        argus = argus_socket() if jetson else None
+        if argus is not None:
+            # a CSI camera: nvarguscamerasrc in the container reaches the Argus daemon on the host
+            words += ["--mount", _mount("bind", argus, argus)]
+    return [*words, image or cuda_image(), *engine], env
+
+
+def engine_command(
+    engine: Path,
+    args: Sequence[str],
+    *,
+    accelerator: str | None,
+    bundle_dir: Path,
+    log_dir: Path | None = None,
+    source: str | None = None,
+    reach: Reach | None = None,
+    offline: bool,
+    container: str | None = None,
+    rootless: bool | None = None,
+) -> EngineCommand:
+    """What starts a bundle's engine: the Apple engine with its words, or (a CUDA bundle) Docker - ``engine`` is then
+    Docker's path (:func:`find_docker`) - running the CUDA engine's image with the same words, its source in Docker's
+    environment (:func:`cuda_words`). ``offline`` (the home's mode, which every caller says): Docker never pulls the
+    image. ``reach``: what a CUDA container may open (default: its source's). ``container``: a service's CUDA run.
+    ``rootless``: whether Docker's daemon is rootless (None: asked of it, :func:`docker_rootless`)."""
+    if accelerator == "cuda":
+        words, env = cuda_words(
+            args,
+            bundle_dir=bundle_dir,
+            log_dir=log_dir,
+            source=source,
+            reach=reach,
+            offline=offline,
+            container=container,
+            rootless=docker_rootless(str(engine)) if rootless is None else rootless,
+        )
+        return EngineCommand(engine, words, env)
+    return EngineCommand(engine, list(args))
+
+
+def parse_line(line: bytes | str) -> dict[str, Any] | None:
+    """One stdout line as the JSON object it is; None for anything else."""
+    text = line.decode("utf-8", "replace") if isinstance(line, bytes) else line
+    text = text.strip()
+    if not text.startswith("{"):
+        return None
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+def query(engine: Path, command: str, *, timeout: float = QUERY_TIMEOUT_S) -> dict[str, Any]:
+    """Ask the engine one thing (``version``, ``cameras``): its answer line. :class:`EngineError` when it fails."""
+    try:
+        done = subprocess.run(  # noqa: S603 - the engine's own path and a fixed word
+            [str(engine), command],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise EngineError(f"The engine could not answer `{command}`: {e}") from e
+    lines = [parse_line(raw) for raw in done.stdout.splitlines()]
+    found = [x for x in lines if x is not None]
+    for line in found:
+        if line.get("type") == command:
+            return line
+    said = next((str(x.get("message")) for x in found if x.get("type") == "error"), None)
+    detail = (
+        said or done.stderr.decode("utf-8", "replace").strip()[-500:] or f"exit {done.returncode}"
+    )
+    raise EngineError(
+        f"The engine could not answer `{command}`: {detail}", details={"exit": done.returncode}
+    )
+
+
+def version(engine: Path) -> dict[str, Any]:
+    """``pictograph-local-engine version``: ``{"engine", "accelerator", ...}``."""
+    return query(engine, "version")
+
+
+def v4l2_cameras(
+    dev: Path = Path("/dev"), sys_root: Path = Path("/sys/class/video4linux")
+) -> dict[str, Any]:
+    """This machine's V4L2 cameras (a CUDA machine's: ``camera:N`` opens ``/dev/videoN``), as the Apple engine's
+    ``cameras`` says them - LOCKSTEP the CUDA engine's own ``session.cameras``; access is whether the device files can
+    be read."""
+    found: list[dict[str, Any]] = []
+    devices: list[str] = []
+    for path in sorted(dev.glob("video*"), key=lambda p: (len(p.name), p.name)):
+        suffix = path.name[len("video") :]
+        if not suffix.isdigit():
+            continue
+        name_file = sys_root / path.name / "name"
+        name = name_file.read_text().strip() if name_file.is_file() else path.name
+        found.append({"index": int(suffix), "id": str(path), "name": name, "formats": []})
+        devices.append(str(path))
+    readable = all(os.access(device, os.R_OK) for device in devices)
+    return {"type": "cameras", "access": "authorized" if readable else "denied", "cameras": found}
+
+
+def cameras(engine: Path) -> dict[str, Any]:
+    """``pictograph-local-engine cameras``: ``{"access", "cameras": [{index, id, name}]}`` - asked, never opened."""
+    return query(engine, "cameras")
+
+
+def _number(value: float) -> str:
+    return f"{float(value):g}"
+
+
+#: A camera's format as the engine reads ``--camera-format`` (LOCKSTEP pictograph-local-engine's
+#: ``MacCameraSource.Target``): ``WIDTHxHEIGHT@RATE``, either part alone.
+_CAMERA_FORMAT = re.compile(r"(?:(\d+)[xX](\d+))?(?:@(\d+(?:\.\d+)?))?")
+
+
+def camera_format(words: str) -> str:
+    """``words`` when they name a camera format the engine reads (``1280x720@30``, ``1920x1080``, ``@60``); else
+    :class:`ValueError`, saying what one looks like."""
+    found = _CAMERA_FORMAT.fullmatch(words.strip())
+    width, height, rate = found.groups() if found else (None, None, None)
+    if (
+        not found
+        or not words.strip()
+        or (width is not None and (int(width) <= 0 or int(height or 0) <= 0))
+        or (rate is not None and not 0 < float(rate) <= 240)
+    ):
+        raise ValueError(
+            f"{words!r} is not a camera format: WIDTHxHEIGHT@RATE (1280x720@30), or either part alone"
+        )
+    return words.strip()
+
+
+def run_args(
+    bundle_dir: Path,
+    *,
+    source: str | None = None,
+    headless: bool = False,
+    keep_open: bool = False,
+    frames: bool = False,
+    confidence: float | None = None,
+    max_rate: float | None = None,
+    seconds: float | None = None,
+    port: int | None = None,
+    allow_origins: Iterable[str] = (),
+    log_dir: Path | None = None,
+    log_budget: int | None = None,
+    file_rate: float | None = None,
+    once: bool = False,
+    run_id: str | None = None,
+    camera_format: str | None = None,
+    settings: str | None = None,
+    exit_on_stdin_close: bool = True,
+) -> list[str]:
+    """The engine's ``run`` words for a bundle: ``--exit-on-stdin-close`` unless a service runs it (nothing holds its
+    stdin there: the service manager starts and stops it)."""
+    args = ["run", "--bundle", str(bundle_dir)]
+    if source:
+        args += ["--source", source]
+    if log_dir is not None:
+        args += ["--log-dir", str(log_dir)]
+    if log_budget:
+        args += ["--log-budget", str(int(log_budget))]
+    if port is not None:
+        args += ["--port", str(int(port))]
+    if headless:
+        args.append("--headless")
+    if keep_open:
+        args.append("--keep-open")
+    origins = [o for o in allow_origins if o]
+    if origins:
+        args += ["--allow-origin", ",".join(origins)]
+    if exit_on_stdin_close:
+        args.append("--exit-on-stdin-close")
+    if frames:
+        args.append("--frames")
+    if max_rate is not None:
+        args += ["--max-rate", _number(max_rate)]
+    if seconds is not None:
+        args += ["--seconds", _number(seconds)]
+    if confidence is not None:
+        args += ["--confidence", _number(confidence)]
+    if run_id:
+        args += ["--run-id", run_id]
+    if file_rate is not None:
+        args += ["--file-rate", _number(file_rate)]
+    if once:
+        args.append("--once")
+    if camera_format:
+        args += ["--camera-format", camera_format]
+    if settings:
+        args += ["--settings", settings]
+    return args
+
+
+class EngineProcess:
+    """One running engine: its stdout read line by line on a thread of its own (each JSON line to its listeners and
+    to :meth:`lines`), its stderr kept (the last lines, for when it fails), its stdin held open until :meth:`end`.
+
+    Lines are kept for :meth:`lines` only when it will read them (``keep_lines``; by default when no ``on_line``
+    listener is given): a hub's session hands every line to its listener and never reads :meth:`lines`, and a line kept
+    for no reader stays for the session's life - a ``run_stats`` line a second is about 270 MB a day."""
+
+    def __init__(
+        self,
+        engine: Path,
+        args: Sequence[str],
+        *,
+        token: str | None = None,
+        env: Mapping[str, str] | None = None,
+        on_line: Callable[[dict[str, Any]], None] | None = None,
+        keep_lines: bool | None = None,
+    ) -> None:
+        # the token and the source are this run's alone: never ones this process inherited
+        own = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, SOURCE_ENV)}
+        if token:
+            own[TOKEN_ENV] = token
+        own.update(env or {})
+        self.argv = [str(engine), *args]
+        self._listeners: list[Callable[[dict[str, Any]], None]] = [on_line] if on_line else []
+        self._keep = (on_line is None) if keep_lines is None else keep_lines
+        self._lines: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._stderr: deque[str] = deque(maxlen=200)
+        self._ended = threading.Event()
+        try:
+            self.proc = subprocess.Popen(  # noqa: S603 - the engine's own path and words built here
+                self.argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=own,
+                start_new_session=True,
+            )
+        except OSError as e:
+            raise EngineError(f"The engine could not start: {e}") from e
+        self._out = threading.Thread(
+            target=self._read_stdout, name="pictograph-local-engine-out", daemon=True
+        )
+        self._err = threading.Thread(
+            target=self._read_stderr, name="pictograph-local-engine-err", daemon=True
+        )
+        self._out.start()
+        self._err.start()
+
+    def __repr__(self) -> str:
+        return f"EngineProcess(pid={self.proc.pid}, alive={self.alive})"
+
+    def _read_stdout(self) -> None:
+        out = self.proc.stdout
+        if out is not None:
+            for raw in iter(out.readline, b""):
+                line = parse_line(raw)
+                if line is None:
+                    continue
+                for listener in list(self._listeners):
+                    with contextlib.suppress(Exception):
+                        listener(line)
+                if self._keep:
+                    self._lines.put(line)
+            out.close()
+        self._err.join(timeout=5.0)
+        self.proc.wait()
+        self.close_stdin()
+        self._ended.set()
+        self._lines.put(None)
+
+    def _read_stderr(self) -> None:
+        err = self.proc.stderr
+        if err is None:
+            return
+        for raw in iter(err.readline, b""):
+            self._stderr.append(raw.decode("utf-8", "replace").rstrip())
+        err.close()
+
+    def subscribe(self, listener: Callable[[dict[str, Any]], None]) -> None:
+        self._listeners.append(listener)
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    @property
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    @property
+    def returncode(self) -> int | None:
+        return self.proc.poll()
+
+    def stderr_tail(self, lines: int = 20) -> str:
+        return "\n".join(list(self._stderr)[-lines:])
+
+    def lines(self, *, poll: float = 0.25) -> Iterator[dict[str, Any]]:
+        """Each JSON line the engine says, as it says it, until it exits (its last line read first). Nothing but the
+        end when the lines are not kept (``keep_lines``)."""
+        while True:
+            try:
+                line = self._lines.get(timeout=poll)
+            except queue.Empty:
+                continue
+            if line is None:
+                self._lines.put(None)  # every later reader sees the end too
+                return
+            yield line
+
+    def wait_ended(self, timeout: float | None = None) -> bool:
+        """Whether the engine exited (and its stdout was read to its end) within ``timeout`` seconds."""
+        return self._ended.wait(timeout)
+
+    def close_stdin(self) -> None:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            with contextlib.suppress(OSError):
+                self.proc.stdin.close()
+
+    def end(self, *, grace: float = END_GRACE_S) -> int | None:
+        """End it: its stdin closed (it ends its run, seals its log and writes its summary), then SIGTERM, then
+        SIGKILL, ``grace`` seconds apart. Answers its exit status."""
+        self.close_stdin()
+        if not self.wait_ended(grace):
+            with contextlib.suppress(OSError):
+                self.proc.terminate()
+            if not self.wait_ended(5.0):
+                with contextlib.suppress(OSError):
+                    self.proc.kill()
+                self.wait_ended(5.0)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            self.proc.wait(timeout=1.0)
+        return self.proc.poll()
+
+
+__all__ = [
+    "END_GRACE_S",
+    "ENGINE_ENV",
+    "ENGINE_NAME",
+    "LISTEN_ENV",
+    "SOURCE_ENV",
+    "TOKEN_ENV",
+    "EngineCommand",
+    "EngineProcess",
+    "Reach",
+    "cameras",
+    "companion_engine",
+    "cuda_words",
+    "engine_command",
+    "find_engine",
+    "parse_line",
+    "query",
+    "run_args",
+    "version",
+]
