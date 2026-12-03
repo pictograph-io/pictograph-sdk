@@ -1,0 +1,211 @@
+"""Where Pictograph local keeps things: ``~/.pictograph/local/`` (``PICTOGRAPH_LOCAL_HOME`` moves it).
+
+::
+
+    deployments/<name>/        a bundle (pictograph.local._bundle)
+    workflows/<name>/
+    logs/<kind>/<name>/<run>/  each run's log, as the engine writes it (pictograph.local._logfiles)
+    config.json                the machine's own choices: {"mode": "offline" | "connected"}
+
+A folder whose name begins with ``.`` is a bundle being pulled (or replaced): never listed.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any
+
+from pictograph.local._bundle import Bundle, check_kind, check_name, read_json, write_json
+from pictograph.local._errors import LocalConflictError, LocalInputError, LocalNotFoundError
+from pictograph.local._logfiles import RunFolder, run_folders
+
+HOME_ENV = "PICTOGRAPH_LOCAL_HOME"
+#: A run whose log changed this recently is being written: its engine runs (the hub and the CLI read it so).
+LIVE_WITHIN_S = 10.0
+#: A run not ended whose log has not changed for this long lost its engine (killed outright: it wrote no summary). A
+#: live follower stops at it and never picks it; a run that just began (its folder new, no batch yet) is live.
+STALE_S = 60.0
+
+
+def quiet_s(folder: RunFolder) -> float:
+    """How long since the run's log last changed: its batches' index, else (a run that just began, no batch yet) its
+    folder."""
+    for path in (folder.path / "batches.jsonl", folder.path):
+        try:
+            return time.time() - path.stat().st_mtime
+        except OSError:
+            continue
+    return float("inf")
+
+
+#: An air-gapped install's lock: ``offline`` (or ``connected``) whatever the switch says, and the switch refuses to move.
+MODE_ENV = "PICTOGRAPH_LOCAL_MODE"
+#: Offline: nothing leaves the machine, and only the bundles on it run. Connected: the platform is reached when a person
+#: asks (a pull, a refresh, the registry) - never in the background. Connected is the default: a new machine pulls first.
+MODES = ("connected", "offline")
+
+
+def home_root() -> Path:
+    """The home: ``PICTOGRAPH_LOCAL_HOME``, else ``~/.pictograph/local``."""
+    found = os.environ.get(HOME_ENV, "").strip()
+    return Path(found).expanduser() if found else Path.home() / ".pictograph" / "local"
+
+
+class LocalHome:
+    """Pictograph local's home: its bundles and their runs' logs."""
+
+    def __init__(self, root: Path | None = None) -> None:
+        self.root = (root or home_root()).expanduser()
+
+    def __repr__(self) -> str:
+        return f"LocalHome({str(self.root)!r})"
+
+    def kind_dir(self, kind: str) -> Path:
+        return self.root / f"{check_kind(kind)}s"
+
+    def bundle_dir(self, kind: str, name: str) -> Path:
+        return self.kind_dir(kind) / check_name(name)
+
+    def logs_dir(self, kind: str, name: str) -> Path:
+        return self.root / "logs" / check_kind(kind) / check_name(name)
+
+    @property
+    def config_path(self) -> Path:
+        return self.root / "config.json"
+
+    def mode_lock(self) -> str | None:
+        """The mode ``PICTOGRAPH_LOCAL_MODE`` holds this machine in, or None. A value it cannot read is refused, never
+        guessed at: a typo must not decide whether an air-gapped machine reaches the network."""
+        value = os.environ.get(MODE_ENV, "").strip().lower()
+        if not value:
+            return None
+        if value not in MODES:
+            raise LocalInputError(
+                f"{MODE_ENV} is offline or connected, not {value!r}.", code="invalid_mode"
+            )
+        return value
+
+    def mode(self) -> str:
+        """``offline`` or ``connected``: the lock (``PICTOGRAPH_LOCAL_MODE``) when set, else the switch's
+        (``config.json``), else connected."""
+        locked = self.mode_lock()
+        if locked is not None:
+            return locked
+        found = read_json(self.config_path)
+        mode = found.get("mode") if isinstance(found, dict) else None
+        return mode if mode in MODES else "connected"
+
+    @property
+    def offline(self) -> bool:
+        return self.mode() == "offline"
+
+    def make(self, folder: Path) -> Path:
+        """``folder`` (the home or one in it) made, the home first and readable by this user alone (0700): a source's
+        address can carry a camera's password, and a run's log says what its camera saw."""
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def set_mode(self, mode: str) -> str:
+        """The switch moved (the CLI's ``mode``, the local UI's): written whole (a rename), the rest of the file kept."""
+        if mode not in MODES:
+            raise LocalInputError(
+                f"The mode is offline or connected, not {mode!r}.", code="invalid_mode"
+            )
+        locked = self.mode_lock()
+        if locked is not None and locked != mode:
+            raise LocalConflictError(
+                f"This machine is held {locked} by {MODE_ENV}: the switch cannot move it.",
+                code="mode_locked",
+                fix=f"Unset {MODE_ENV} where Pictograph local starts to use the switch.",
+            )
+        self.make(self.root)
+        found = read_json(self.config_path)
+        write_json(self.config_path, {**(found if isinstance(found, dict) else {}), "mode": mode})
+        return mode
+
+    def require_connected(self, doing: str) -> None:
+        """Refuses ``doing`` (what needs the network: a pull, the registry) while offline - before anything is sent."""
+        if self.offline:
+            raise LocalConflictError(
+                f"Pictograph local is offline: {doing} needs the network, and nothing leaves this machine while it "
+                "is offline.",
+                code="offline",
+                fix="`pictograph local mode connected` (or the local UI's switch) connects it; offline, the models "
+                "already here run.",
+            )
+
+    def bundles(self, kind: str | None = None) -> list[Bundle]:
+        """Every bundle here (of ``kind``), by kind then name."""
+        kinds = [check_kind(kind)] if kind is not None else ["deployment", "workflow"]
+        out: list[Bundle] = []
+        for k in kinds:
+            folder = self.kind_dir(k)
+            if not folder.is_dir():
+                continue
+            for child in sorted(folder.iterdir(), key=lambda p: p.name):
+                if child.name.startswith(".") or not (child / "bundle.json").is_file():
+                    continue
+                try:
+                    out.append(Bundle.load(child, k))
+                except Exception:  # noqa: S112 - an unreadable bundle is not listed; `get` says why
+                    continue
+        return out
+
+    def bundle(self, kind: str, name: str) -> Bundle:
+        """The bundle ``name`` of ``kind``; :class:`LocalNotFoundError` when there is none."""
+        directory = self.bundle_dir(kind, name)
+        if not (directory / "bundle.json").is_file():
+            raise LocalNotFoundError(
+                f"There is no local {kind} named {name!r}.",
+                fix=f"`pictograph local {kind}s list` shows what is here; "
+                f"`pictograph local {kind}s pull` brings one.",
+            )
+        return Bundle.load(directory, kind)
+
+    def delete(self, kind: str, name: str, *, logs: bool = True) -> dict[str, Any]:
+        """The bundle removed - and its runs' logs, unless ``logs=False``."""
+        bundle = self.bundle(kind, name)
+        shutil.rmtree(bundle.dir)
+        logs_dir = self.logs_dir(kind, name)
+        removed_logs = False
+        if logs and logs_dir.is_dir():
+            shutil.rmtree(logs_dir)
+            removed_logs = True
+        return {"kind": kind, "name": bundle.name, "deleted": True, "logs_deleted": removed_logs}
+
+    def live_run(self, kind: str, name: str) -> str | None:
+        """The id of the bundle's run whose log is being written now (an engine of it runs), else None."""
+        for folder in self.runs(kind, name):
+            if not folder.ended and quiet_s(folder) < LIVE_WITHIN_S:
+                return folder.id
+        return None
+
+    def runs(self, kind: str, name: str) -> list[RunFolder]:
+        """The bundle's runs (each with a log), newest first."""
+        return run_folders(self.logs_dir(kind, name))
+
+    def run(self, kind: str, name: str, run: str | None = None) -> RunFolder:
+        """One run of the bundle (``run``: its id; None: the newest); :class:`LocalNotFoundError` when there is none."""
+        if run is None:
+            found = self.runs(kind, name)
+            if not found:
+                raise LocalNotFoundError(
+                    f"{name} has no log yet: run it first.",
+                    fix=f"`pictograph local {kind}s run {name}` starts one.",
+                )
+            return found[0]
+        check_name(run)
+        folder = self.logs_dir(kind, name) / run
+        if not folder.is_dir():
+            raise LocalNotFoundError(
+                f"{name} has no run {run!r}.",
+                fix=f"`pictograph local {kind}s logs {name}` reads its newest run.",
+            )
+        return RunFolder(folder)
+
+
+__all__ = ["HOME_ENV", "LocalHome", "home_root"]
