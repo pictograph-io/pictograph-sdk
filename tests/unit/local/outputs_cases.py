@@ -1,0 +1,217 @@
+"""One table of ``outputs`` / ``health`` cases, each read by the SDK and by an engine's own parser: what one takes the
+other takes, what one refuses the other refuses (LOCKSTEP the Linux + CUDA engine's ``settings.py``; the macOS + Apple
+silicon engine's ``LocalSettings`` holds the same cases but for the types it does not send to)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+HOOK = "https://hooks.example.com/x"
+
+#: (name, outputs, takes) - read for a Linux + CUDA bundle.
+OUTPUTS: list[tuple[str, Any, bool]] = [
+    ("none", None, True),
+    ("an empty list is none", [], True),
+    ("a webhook", [{"type": "webhook", "url": HOOK}], True),
+    (
+        "a webhook, every key",
+        [
+            {
+                "type": "webhook",
+                "url": HOOK,
+                "streams": ["events", "stats"],
+                "max_queue": 2048,
+                "secret_env": "HOOK_SECRET",
+            }
+        ],
+        True,
+    ),
+    (
+        "a null optional key is passed over",
+        [{"type": "webhook", "url": HOOK, "secret_env": None}],
+        True,
+    ),
+    ("http too", [{"type": "webhook", "url": "http://10.0.0.5:8080/in"}], True),
+    ("an upper-case scheme", [{"type": "webhook", "url": "HTTPS://hooks.example.com/x"}], False),
+    ("an ftp url", [{"type": "webhook", "url": "ftp://hooks.example.com/x"}], False),
+    ("a url with no host", [{"type": "webhook", "url": "https:///x"}], False),
+    ("a url with a space", [{"type": "webhook", "url": "https://hooks.example.com/a b"}], False),
+    (
+        "a url with a bad port",
+        [{"type": "webhook", "url": "https://hooks.example.com:http/x"}],
+        False,
+    ),
+    ("no url", [{"type": "webhook"}], False),
+    ("a null url", [{"type": "webhook", "url": None}], False),
+    ("the platform", [{"type": "webhook", "url": "https://api.pictograph.io/in"}], False),
+    ("the platform's apex", [{"type": "webhook", "url": "https://pictograph.io/in"}], False),
+    ("not the platform", [{"type": "webhook", "url": "https://notpictograph.io/in"}], True),
+    ("a secret's name", [{"type": "webhook", "url": HOOK, "secret_env": "hook_secret"}], False),
+    (
+        "a secret's name with a digit first",
+        [{"type": "webhook", "url": HOOK, "secret_env": "1SECRET"}],
+        False,
+    ),
+    (
+        "PRT's own name",
+        [{"type": "webhook", "url": HOOK, "secret_env": "PRT_WHEP_SERVE_TOKEN"}],
+        False,
+    ),
+    (
+        "the engine's own name",
+        [{"type": "webhook", "url": HOOK, "secret_env": "PICTOGRAPH_LOCAL_TOKEN"}],
+        False,
+    ),
+    (
+        "an mqtt",
+        [{"type": "mqtt", "host": "broker.local", "port": 1883, "topic": "plant/line-1"}],
+        True,
+    ),
+    (
+        "an mqtt wildcard +",
+        [{"type": "mqtt", "host": "broker.local", "port": 1883, "topic": "plant/+"}],
+        False,
+    ),
+    (
+        "an mqtt wildcard #",
+        [{"type": "mqtt", "host": "broker.local", "port": 1883, "topic": "plant/#"}],
+        False,
+    ),
+    ("an mqtt with no topic", [{"type": "mqtt", "host": "broker.local", "port": 1883}], False),
+    (
+        "an mqtt's config",
+        [{"type": "mqtt", "host": "b", "port": 1883, "topic": "t", "config": "mqtt.conf"}],
+        True,
+    ),
+    ("a port 0", [{"type": "tcp", "host": "10.0.0.2", "port": 0}], False),
+    ("a port 65536", [{"type": "tcp", "host": "10.0.0.2", "port": 65536}], False),
+    ("a port as 9000.0", [{"type": "tcp", "host": "10.0.0.2", "port": 9000.0}], True),
+    ("a port as 90.5", [{"type": "tcp", "host": "10.0.0.2", "port": 90.5}], False),
+    ("a port as text", [{"type": "tcp", "host": "10.0.0.2", "port": "9000"}], False),
+    ("a port as true", [{"type": "tcp", "host": "10.0.0.2", "port": True}], False),
+    ("a udp", [{"type": "udp", "host": "10.0.0.2", "port": 9000}], True),
+    ("a host with a space", [{"type": "udp", "host": "10.0.0 .2", "port": 9000}], False),
+    ("a host with a tab", [{"type": "udp", "host": "a\tb", "port": 9000}], False),
+    ("a kafka", [{"type": "kafka", "brokers": "k1:9092,k2:9092", "topic": "plant.events"}], True),
+    ("a kafka, IPv6", [{"type": "kafka", "brokers": "[fd00::1]:9092", "topic": "t"}], True),
+    ("a kafka broker with no port", [{"type": "kafka", "brokers": "k1", "topic": "t"}], False),
+    (
+        "a kafka broker of the platform",
+        [{"type": "kafka", "brokers": "k.pictograph.io:9092", "topic": "t"}],
+        False,
+    ),
+    (
+        "a kafka topic with a slash",
+        [{"type": "kafka", "brokers": "k1:9092", "topic": "a/b"}],
+        False,
+    ),
+    ("a kafka topic of 250", [{"type": "kafka", "brokers": "k1:9092", "topic": "a" * 250}], False),
+    ("a kafka topic '..'", [{"type": "kafka", "brokers": "k1:9092", "topic": ".."}], False),
+    ("a redis", [{"type": "redis", "host": "10.0.0.3", "port": 6379, "topic": "events"}], True),
+    ("an amqp", [{"type": "amqp", "host": "10.0.0.4", "port": 5672, "topic": "events"}], True),
+    ("a file", [{"type": "file", "path": "events.jsonl", "rotate_mb": 100}], True),
+    ("a file with a slash", [{"type": "file", "path": "logs/events.jsonl"}], False),
+    ("a file with .. inside", [{"type": "file", "path": "a..b.jsonl"}], False),
+    ("a file named .", [{"type": "file", "path": "."}], False),
+    ("a file name of 256 bytes", [{"type": "file", "path": "a" * 256}], False),
+    ("a file name of 255 bytes", [{"type": "file", "path": "a" * 255}], True),
+    ("rotate_mb 1000001", [{"type": "file", "path": "e.jsonl", "rotate_mb": 1_000_001}], False),
+    ("rotate_mb 0", [{"type": "file", "path": "e.jsonl", "rotate_mb": 0}], True),
+    ("another type's key", [{"type": "file", "path": "e.jsonl", "url": HOOK}], False),
+    ("a webhook's config", [{"type": "webhook", "url": HOOK, "config": "x"}], False),
+    ("an unknown key", [{"type": "udp", "host": "10.0.0.2", "port": 9, "batch_ms": 5}], False),
+    (
+        "a null unknown key",
+        [{"type": "udp", "host": "10.0.0.2", "port": 9, "batch_ms": None}],
+        False,
+    ),
+    ("streams: none", [{"type": "udp", "host": "10.0.0.2", "port": 9, "streams": []}], False),
+    (
+        "streams: twice",
+        [{"type": "udp", "host": "10.0.0.2", "port": 9, "streams": ["events", "events"]}],
+        False,
+    ),
+    (
+        "streams: unknown",
+        [{"type": "udp", "host": "10.0.0.2", "port": 9, "streams": ["captures"]}],
+        False,
+    ),
+    ("max_queue 15", [{"type": "udp", "host": "10.0.0.2", "port": 9, "max_queue": 15}], False),
+    (
+        "max_queue 65537",
+        [{"type": "udp", "host": "10.0.0.2", "port": 9, "max_queue": 65537}],
+        False,
+    ),
+    ("max_queue 16", [{"type": "udp", "host": "10.0.0.2", "port": 9, "max_queue": 16}], True),
+    ("websocket", [{"type": "websocket", "port": 8080}], False),
+    ("pictograph", [{"type": "pictograph", "url": HOOK}], False),
+    ("stdout", [{"type": "stdout"}], False),
+    ("no type", [{"url": HOOK}], False),
+    ("an unknown type", [{"type": "smtp", "host": "mail"}], False),
+    ("not a list", {"type": "webhook", "url": HOOK}, False),
+    ("not an object", ["webhook"], False),
+    ("nine", [{"type": "udp", "host": "10.0.0.2", "port": 9000 + i} for i in range(9)], False),
+    ("eight", [{"type": "udp", "host": "10.0.0.2", "port": 9000 + i} for i in range(8)], True),
+]
+
+#: (name, health, takes).
+HEALTH: list[tuple[str, Any, bool]] = [
+    ("none", None, True),
+    ("an empty object is none", {}, True),
+    ("off", {"no_frames_exit_s": 0}, True),
+    ("off, null", {"no_frames_exit_s": None, "heartbeat": None}, True),
+    ("five minutes", {"no_frames_exit_s": 300}, True),
+    ("five minutes as 300.0", {"no_frames_exit_s": 300.0}, True),
+    ("29 s", {"no_frames_exit_s": 29}, False),
+    ("a day and a second", {"no_frames_exit_s": 86401}, False),
+    ("a fraction", {"no_frames_exit_s": 30.5}, False),
+    ("as text", {"no_frames_exit_s": "300"}, False),
+    ("as true", {"no_frames_exit_s": True}, False),
+    ("a heartbeat", {"heartbeat": {"url": HOOK}}, True),
+    (
+        "a heartbeat, every key",
+        {"heartbeat": {"url": HOOK, "interval_s": 30, "secret_env": "BEAT"}},
+        True,
+    ),
+    ("an interval of 12.5 s", {"heartbeat": {"url": HOOK, "interval_s": 12.5}}, True),
+    ("an interval of 9 s", {"heartbeat": {"url": HOOK, "interval_s": 9}}, False),
+    ("an interval of 3601 s", {"heartbeat": {"url": HOOK, "interval_s": 3601}}, False),
+    ("an interval as true", {"heartbeat": {"url": HOOK, "interval_s": True}}, False),
+    ("a heartbeat with no url", {"heartbeat": {"interval_s": 30}}, False),
+    ("an empty heartbeat", {"heartbeat": {}}, False),
+    (
+        "a heartbeat to the platform",
+        {"heartbeat": {"url": "https://api.pictograph.io/beat"}},
+        False,
+    ),
+    ("a heartbeat's unknown key", {"heartbeat": {"url": HOOK, "method": "PUT"}}, False),
+    ("a heartbeat's reserved secret", {"heartbeat": {"url": HOOK, "secret_env": "PRT_X"}}, False),
+    ("health's unknown key", {"restart": True}, False),
+    ("not an object", [300], False),
+]
+
+#: (host, addresses it resolves to, takes offline).
+OFFLINE: list[tuple[str, list[str], bool]] = [
+    ("127.0.0.1", [], True),
+    ("10.1.2.3", [], True),
+    ("172.16.0.1", [], True),
+    ("172.32.0.1", [], False),
+    ("192.168.1.10", [], True),
+    ("100.64.0.1", [], True),
+    ("100.128.0.1", [], False),
+    ("169.254.10.1", [], True),
+    ("8.8.8.8", [], False),
+    ("::1", [], True),
+    ("fd12:3456::1", [], True),
+    ("fe80::1", [], True),
+    ("2001:4860::8888", [], False),
+    ("::ffff:192.168.1.1", [], True),
+    ("localhost", [], True),
+    ("broker.local", [], True),
+    ("plant-broker", ["10.0.0.9"], True),
+    ("plant-broker-dual", ["10.0.0.9", "fd00::9"], True),
+    ("hooks.example.com", ["93.184.216.34"], False),
+    ("half-public", ["10.0.0.9", "93.184.216.34"], False),
+    ("nowhere", [], False),
+    ("x.localhost", [], False),
+]
