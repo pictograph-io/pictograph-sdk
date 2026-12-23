@@ -1,0 +1,17 @@
+{
+  "name": "pictograph",
+  "description": "Pictograph for Claude Code: eyes for agents. Watch a live camera on your own device, look at any moment, label images with SAM3, train detection, segmentation and keypoint models, and deploy them.",
+  "owner": {
+    "name": "Pictograph",
+    "email": "support@pictograph.io",
+    "url": "https://pictograph.io"
+  },
+  "plugins": [
+    {
+      "name": "pictograph",
+      "source": "./claude-plugin",
+      "description": "Eyes for Claude: it watches a live camera, a video or an RTSP stream on your own device, looks at any moment, and makes the models it needs. Connects Pictograph's MCP server and teaches Claude Code its CLI and Python SDK.",
+      "category": "development"
+    }
+  ]
+}
