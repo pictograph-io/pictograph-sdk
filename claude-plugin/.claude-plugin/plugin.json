@@ -1,0 +1,44 @@
+{
+  "name": "pictograph",
+  "displayName": "Pictograph",
+  "version": "1.70.20",
+  "description": "Eyes for Claude: it watches a live camera, a video or an RTSP stream on your own device, looks at any moment, and makes the models it needs. Connects Pictograph's MCP server and teaches Claude Code its CLI and Python SDK: label image datasets, draft labels with SAM3, train RF-DETR, YOLOX and Segformer models, deploy them as GPU endpoints, and run trained models as tools.",
+  "author": {
+    "name": "Pictograph",
+    "email": "support@pictograph.io",
+    "url": "https://pictograph.io"
+  },
+  "homepage": "https://pictograph.io/docs/agents",
+  "repository": "https://github.com/pictograph-io/pictograph-sdk",
+  "license": "MIT",
+  "keywords": [
+    "computer-vision",
+    "mcp",
+    "camera",
+    "object-detection",
+    "segmentation",
+    "sam3",
+    "rf-detr",
+    "real-time",
+    "video",
+    "annotation",
+    "training",
+    "inference"
+  ],
+  "icon": "./.claude-plugin/icon.png",
+  "documentationUrl": "https://pictograph.io/docs/agents",
+  "supportUrl": "https://github.com/pictograph-io/pictograph-sdk/issues",
+  "privacyPolicyUrl": "https://pictograph.io/privacy",
+  "termsOfServiceUrl": "https://pictograph.io/terms",
+  "userConfig": {
+    "api_key": {
+      "type": "string",
+      "title": "Pictograph API key",
+      "description": "From app.pictograph.io, Settings, API Keys. Used by the MCP server, and set as PICTOGRAPH_API_KEY for the session's commands. Leave empty to use your own PICTOGRAPH_API_KEY or `pictograph login` instead.",
+      "sensitive": true
+    }
+  },
+  "metadata": {
+    "contentHash": "0d0cd312fa2f02a0"
+  }
+}
