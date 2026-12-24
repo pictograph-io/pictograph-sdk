@@ -1,0 +1,57 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.pictograph-io/pictograph",
+  "title": "Pictograph",
+  "description": "Eyes for agents: watch a live camera on your own device, look at any moment, train the models.",
+  "websiteUrl": "https://pictograph.io/docs/agents/mcp",
+  "repository": {
+    "url": "https://github.com/pictograph-io/pictograph-sdk",
+    "source": "github"
+  },
+  "version": "1.70.18",
+  "icons": [
+    {
+      "src": "https://pictograph.io/favicon-512.png",
+      "mimeType": "image/png",
+      "sizes": ["512x512"]
+    }
+  ],
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "pictograph",
+      "version": "1.70.18",
+      "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--with",
+          "value": "pictograph[mcp]"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "PICTOGRAPH_API_KEY",
+          "description": "Your Pictograph API key: app.pictograph.io, Settings, API Keys.",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "PICTOGRAPH_MCP_BUDGET",
+          "description": "Dollars a month your agents may spend without asking. Empty: every paid step asks you first.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ],
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
