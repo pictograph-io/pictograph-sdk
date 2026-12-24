@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "pictograph": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/mcp.sh",
+      "args": [],
+      "env": { "PICTOGRAPH_PLUGIN_KEY": "${user_config.api_key}" }
+    }
+  }
+}
