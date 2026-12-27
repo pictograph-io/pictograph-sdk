@@ -1,0 +1,10 @@
+# ------------------------------------------------------------------------
+# RF-DETR
+# Copyright (c) 2025 Roboflow. All Rights Reserved.
+# Licensed under the Apache License, Version 2.0 [see LICENSE for details]
+# ------------------------------------------------------------------------
+# ------------------------------------------------------------------------
+# VENDORED INTO THE PICTOGRAPH SDK from rfdetr 1.13.2 (Apache-2.0).
+# Modified by Pictograph: imports rewritten onto this package, training-only
+# code paths removed. See ../_rfdetr/NOTICE.
+# ------------------------------------------------------------------------
