@@ -1,0 +1,460 @@
+{
+ "comment": "A bundle's settings' `captures`, as Pictograph local takes them (LOCKSTEP). `taken`: what a person writes, how it is said with each default written out (null: nothing is saved), and PRT's triggers for it - the platform's own for a deployment's stream, whose test holds them here. `refused`: the words for one no engine takes. Read by both engines' tests, the SDK's (a copy of this file) and the platform's.",
+ "interval_s": 1.0,
+ "taken": [
+  {
+   "what": "nothing named: nothing saved",
+   "captures": {},
+   "said": null,
+   "triggers": []
+  },
+  {
+   "what": "each off",
+   "captures": {
+    "passive_capture": null,
+    "active_capture": null
+   },
+   "said": null,
+   "triggers": []
+  },
+  {
+   "what": "a passive frame, every default",
+   "captures": {
+    "passive_capture": {}
+   },
+   "said": {
+    "passive_capture": {
+     "every_s": 10.0,
+     "directory": "/",
+     "new_folder_each_run": false
+    },
+    "active_capture": null,
+    "budget_bytes": 10737418240
+   },
+   "triggers": [
+    {
+     "id": "passive-a7f1d7bc",
+     "mode": "repeat",
+     "cooldown_s": 10.0,
+     "capture_only": true,
+     "priority": 0,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "a passive frame every five seconds, a folder each run",
+   "captures": {
+    "passive_capture": {
+     "every_s": 5,
+     "directory": "yard/night/",
+     "new_folder_each_run": true
+    }
+   },
+   "said": {
+    "passive_capture": {
+     "every_s": 5.0,
+     "directory": "/yard/night",
+     "new_folder_each_run": true
+    },
+    "active_capture": null,
+    "budget_bytes": 10737418240
+   },
+   "triggers": [
+    {
+     "id": "passive-a7f1d7bc",
+     "mode": "repeat",
+     "cooldown_s": 5.0,
+     "capture_only": true,
+     "priority": 0,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "an active frame while any class is in view",
+   "captures": {
+    "active_capture": {
+     "every_s": 2
+    }
+   },
+   "said": {
+    "passive_capture": null,
+    "active_capture": {
+     "every_s": 2.0,
+     "directory": "/",
+     "new_folder_each_run": false,
+     "classes": null
+    },
+    "budget_bytes": 10737418240
+   },
+   "triggers": [
+    {
+     "id": "active-96879611",
+     "when": {
+      "combinator": "any",
+      "rules": [
+       {
+        "subject": "class_count",
+        "operator": ">=",
+        "threshold": 1
+       }
+      ]
+     },
+     "mode": "repeat",
+     "cooldown_s": 2.0,
+     "capture_only": true,
+     "priority": 1,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "an active frame while one of its classes is, each named once",
+   "captures": {
+    "active_capture": {
+     "every_s": 2.5,
+     "classes": [
+      "person",
+      "car",
+      "person"
+     ],
+     "directory": "/people"
+    }
+   },
+   "said": {
+    "passive_capture": null,
+    "active_capture": {
+     "every_s": 2.5,
+     "directory": "/people",
+     "new_folder_each_run": false,
+     "classes": [
+      "person",
+      "car"
+     ]
+    },
+    "budget_bytes": 10737418240
+   },
+   "triggers": [
+    {
+     "id": "active-96879611",
+     "when": {
+      "combinator": "any",
+      "rules": [
+       {
+        "subject": "class_count",
+        "operator": ">=",
+        "threshold": 1,
+        "class_name": "person"
+       },
+       {
+        "subject": "class_count",
+        "operator": ">=",
+        "threshold": 1,
+        "class_name": "car"
+       }
+      ]
+     },
+     "mode": "repeat",
+     "cooldown_s": 2.5,
+     "capture_only": true,
+     "priority": 1,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "both, the active one first",
+   "captures": {
+    "passive_capture": {
+     "every_s": 60
+    },
+    "active_capture": {
+     "every_s": 1,
+     "classes": [
+      "truck"
+     ]
+    }
+   },
+   "said": {
+    "passive_capture": {
+     "every_s": 60.0,
+     "directory": "/",
+     "new_folder_each_run": false
+    },
+    "active_capture": {
+     "every_s": 1.0,
+     "directory": "/",
+     "new_folder_each_run": false,
+     "classes": [
+      "truck"
+     ]
+    },
+    "budget_bytes": 10737418240
+   },
+   "triggers": [
+    {
+     "id": "active-96879611",
+     "when": {
+      "combinator": "any",
+      "rules": [
+       {
+        "subject": "class_count",
+        "operator": ">=",
+        "threshold": 1,
+        "class_name": "truck"
+       }
+      ]
+     },
+     "mode": "repeat",
+     "cooldown_s": 1.0,
+     "capture_only": true,
+     "priority": 1,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    },
+    {
+     "id": "passive-a7f1d7bc",
+     "mode": "repeat",
+     "cooldown_s": 60.0,
+     "capture_only": true,
+     "priority": 0,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "a budget of its own",
+   "captures": {
+    "passive_capture": {
+     "every_s": 3600
+    },
+    "budget_bytes": 1073741824
+   },
+   "said": {
+    "passive_capture": {
+     "every_s": 3600.0,
+     "directory": "/",
+     "new_folder_each_run": false
+    },
+    "active_capture": null,
+    "budget_bytes": 1073741824
+   },
+   "triggers": [
+    {
+     "id": "passive-a7f1d7bc",
+     "mode": "repeat",
+     "cooldown_s": 3600.0,
+     "capture_only": true,
+     "priority": 0,
+     "actions": [
+      {
+       "type": "snapshot",
+       "quality": 92
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "what": "a budget alone is kept",
+   "captures": {
+    "budget_bytes": 16777216
+   },
+   "said": {
+    "passive_capture": null,
+    "active_capture": null,
+    "budget_bytes": 16777216
+   },
+   "triggers": []
+  }
+ ],
+ "refused": [
+  {
+   "what": "no object",
+   "captures": [],
+   "words": "settings.json: captures takes passive_capture, active_capture and budget_bytes, or is null"
+  },
+  {
+   "what": "a key it does not take",
+   "captures": {
+    "passive": {}
+   },
+   "words": "settings.json: captures takes passive_capture, active_capture and budget_bytes, or is null"
+  },
+  {
+   "what": "a capture that is no object",
+   "captures": {
+    "passive_capture": true
+   },
+   "words": "settings.json: captures.passive_capture takes every_s, directory and new_folder_each_run, or is null"
+  },
+  {
+   "what": "classes are Active capture's alone",
+   "captures": {
+    "passive_capture": {
+     "classes": [
+      "car"
+     ]
+    }
+   },
+   "words": "settings.json: captures.passive_capture takes every_s, directory and new_folder_each_run, or is null"
+  },
+  {
+   "what": "sooner than a second",
+   "captures": {
+    "passive_capture": {
+     "every_s": 0.5
+    }
+   },
+   "words": "settings.json: captures.passive_capture.every_s is seconds, 1 to 3600"
+  },
+  {
+   "what": "later than an hour",
+   "captures": {
+    "active_capture": {
+     "every_s": 3601
+    }
+   },
+   "words": "settings.json: captures.active_capture.every_s is seconds, 1 to 3600"
+  },
+  {
+   "what": "a number that is a word",
+   "captures": {
+    "active_capture": {
+     "every_s": "5"
+    }
+   },
+   "words": "settings.json: captures.active_capture.every_s is seconds, 1 to 3600"
+  },
+  {
+   "what": "a number that is a flag",
+   "captures": {
+    "active_capture": {
+     "every_s": true
+    }
+   },
+   "words": "settings.json: captures.active_capture.every_s is seconds, 1 to 3600"
+  },
+  {
+   "what": "no class at all",
+   "captures": {
+    "active_capture": {
+     "classes": []
+    }
+   },
+   "words": "settings.json: captures.active_capture.classes is a list of class names, or null for every class"
+  },
+  {
+   "what": "a class with no name",
+   "captures": {
+    "active_capture": {
+     "classes": [
+      "car",
+      ""
+     ]
+    }
+   },
+   "words": "settings.json: captures.active_capture.classes is a list of class names, or null for every class"
+  },
+  {
+   "what": "a class that is no name",
+   "captures": {
+    "active_capture": {
+     "classes": [
+      3
+     ]
+    }
+   },
+   "words": "settings.json: captures.active_capture.classes is a list of class names, or null for every class"
+  },
+  {
+   "what": "a folder outside",
+   "captures": {
+    "passive_capture": {
+     "directory": "/people/../.."
+    }
+   },
+   "words": "settings.json: captures.passive_capture.directory is a folder, such as /people"
+  },
+  {
+   "what": "a hidden folder",
+   "captures": {
+    "active_capture": {
+     "directory": "/people/.night"
+    }
+   },
+   "words": "settings.json: captures.active_capture.directory is a folder, such as /people"
+  },
+  {
+   "what": "a folder with a line break",
+   "captures": {
+    "passive_capture": {
+     "directory": "/peo\nple"
+    }
+   },
+   "words": "settings.json: captures.passive_capture.directory is a folder, such as /people"
+  },
+  {
+   "what": "a folder that is a number",
+   "captures": {
+    "passive_capture": {
+     "directory": 5
+    }
+   },
+   "words": "settings.json: captures.passive_capture.directory is a folder, such as /people"
+  },
+  {
+   "what": "a flag that is a number",
+   "captures": {
+    "passive_capture": {
+     "new_folder_each_run": 1
+    }
+   },
+   "words": "settings.json: captures.passive_capture.new_folder_each_run is true or false"
+  },
+  {
+   "what": "a budget under the least",
+   "captures": {
+    "budget_bytes": 16777215
+   },
+   "words": "settings.json: captures.budget_bytes is a whole number of bytes, at least 16777216 (16 MiB), or null"
+  },
+  {
+   "what": "a budget with a fraction",
+   "captures": {
+    "budget_bytes": 20000000.5
+   },
+   "words": "settings.json: captures.budget_bytes is a whole number of bytes, at least 16777216 (16 MiB), or null"
+  }
+ ]
+}
