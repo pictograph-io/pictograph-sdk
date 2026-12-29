@@ -1,0 +1,17 @@
+{
+  "name": "pictograph",
+  "description": "Pictograph for Claude Code: label images with SAM3, train vision models, run them on images and live video, and get the picture when something happens on a camera.",
+  "owner": {
+    "name": "Pictograph",
+    "email": "support@pictograph.io",
+    "url": "https://pictograph.io"
+  },
+  "plugins": [
+    {
+      "name": "pictograph",
+      "source": "./claude-plugin",
+      "description": "Claude labels images, trains a vision model and runs it, and is told when something you care about happens on a camera, a video or an RTSP stream, with the picture of that moment. Connects Pictograph's MCP server and teaches Claude Code the Pictograph CLI and Python SDK.",
+      "category": "development"
+    }
+  ]
+}
