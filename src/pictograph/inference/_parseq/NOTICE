@@ -1,0 +1,38 @@
+Pictograph SDK - the text recognition network PARSeq, derived from baudm/parseq
+===============================================================================
+
+This directory contains source code derived from PARSeq ("Scene Text Recognition with
+Permuted Autoregressive Sequence Models", Bautista and Atienza, ECCV 2022),
+redistributed under the Apache License, Version 2.0. The full licence text is in
+./LICENSE.
+
+Origin
+------
+    Project:  Scene Text Recognition Model Hub (strhub)
+    Commit:   1902db043c029a7e03a3818c616c06600af574be (2024-04-24)
+    Upstream: https://github.com/baudm/parseq
+    Copyright 2022 Darwin Bautista.
+    Licensed under the Apache License, Version 2.0.
+
+    The encoder's layout is timm's VisionTransformer, which upstream subclasses:
+    https://github.com/huggingface/pytorch-image-models
+    Copyright 2019 Ross Wightman. Licensed under the Apache License, Version 2.0.
+
+The weights our models begin from are that project's released ones (release v1.0.0:
+parseq and parseq_tiny), under the same licence.
+
+WHAT IS HERE, AND WHAT WAS CHANGED
+----------------------------------
+    network.py    from strhub/models/parseq/model.py and modules.py (Apache-2.0
+                  section 4(b): modified). One plain torch.nn definition without timm or
+                  PyTorch Lightning: the encoder's blocks, the one decoder layer with its
+                  query stream, and both ways of decoding. An nn.MultiheadAttention's one
+                  matrix is three layers, so keys and values are made once; the content
+                  stream, which a single layer never uses, is left out; the normalization
+                  of the picture happens inside. `Reader` is new: the same arithmetic
+                  without integers, which is what is exported.
+
+    __init__.py   Pictograph original (the builder and the metadata contract).
+
+Not here: strhub's training systems, its data modules, its augmentation and its other
+models (ABINet, CRNN, TRBA, ViTSTR). The training step is in Pictograph's own pipeline.
