@@ -1,0 +1,35 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "pictograph",
+  "displayName": "Pictograph",
+  "version": "1.70.58",
+  "description": "Label images, train a vision model and run the model, and be told when something you care about happens on a camera, a video or an RTSP stream, with the picture of that moment.",
+  "author": {
+    "name": "Pictograph",
+    "email": "support@pictograph.io",
+    "url": "https://pictograph.io"
+  },
+  "homepage": "https://pictograph.io/docs/agents/mcp",
+  "repository": "https://github.com/pictograph-io/pictograph-sdk",
+  "license": "MIT",
+  "keywords": [
+    "computer-vision",
+    "mcp",
+    "camera",
+    "object-detection",
+    "segmentation",
+    "sam3",
+    "rf-detr",
+    "real-time",
+    "video",
+    "annotation",
+    "training",
+    "inference"
+  ],
+  "logo": "assets/icon.png",
+  "suggestedPrompts": [
+    "Watch my camera and tell me when a person comes into view.",
+    "Label the images in this folder, and show me the ones you are least sure of.",
+    "What do I have in Pictograph?"
+  ]
+}
