@@ -1,0 +1,37 @@
+{
+  "name": "pictograph",
+  "version": "1.70.55",
+  "author": {
+    "name": "Pictograph",
+    "email": "support@pictograph.io",
+    "url": "https://pictograph.io"
+  },
+  "homepage": "https://pictograph.io/docs/agents/mcp",
+  "repository": "https://github.com/pictograph-io/pictograph-sdk",
+  "license": "MIT",
+  "keywords": [
+    "computer-vision",
+    "mcp",
+    "camera",
+    "object-detection",
+    "segmentation",
+    "sam3",
+    "rf-detr",
+    "real-time",
+    "video",
+    "annotation",
+    "training",
+    "inference"
+  ],
+  "description": "Label images, train a vision model and run the model, and be told when something you care about happens on a camera, a video or an RTSP stream, with the picture of that moment.",
+  "skills": "./skills/",
+  "mcpServers": "./.codex-plugin/mcp.json",
+  "interface": {
+    "displayName": "Pictograph",
+    "shortDescription": "Computer vision for agents",
+    "developerName": "Pictograph",
+    "websiteURL": "https://pictograph.io/docs/agents/mcp",
+    "privacyPolicyURL": "https://pictograph.io/privacy",
+    "termsOfServiceURL": "https://pictograph.io/terms"
+  }
+}
