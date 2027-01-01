@@ -1,0 +1,35 @@
+{
+  "mcpServers": {
+    "pictograph": {
+      "command": "sh",
+      "args": [
+        "${PLUGIN_ROOT}/mcp.sh",
+        "--wait",
+        "3600"
+      ],
+      "timeoutSeconds": 3660,
+      "tools": {
+        "overview": {
+          "eager": true
+        },
+        "predict": {
+          "eager": true
+        },
+        "stream": {
+          "eager": true
+        },
+        "look": {
+          "eager": true
+        },
+        "monitor": {
+          "eager": true,
+          "background": "always"
+        },
+        "wait": {
+          "eager": true,
+          "background": "always"
+        }
+      }
+    }
+  }
+}

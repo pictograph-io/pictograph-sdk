@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "pictograph": {
+      "command": "sh",
+      "args": ["mcp.sh", "--wait", "3600"],
+      "cwd": ".",
+      "tool_timeout_sec": 3660,
+      "env_vars": ["PICTOGRAPH_API_KEY", "PICTOGRAPH_MCP_BUDGET"]
+    }
+  }
+}
